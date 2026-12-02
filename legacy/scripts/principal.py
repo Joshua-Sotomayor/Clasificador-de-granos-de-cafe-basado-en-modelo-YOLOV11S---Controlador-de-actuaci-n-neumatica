@@ -3,8 +3,8 @@ Punto de Entrada Principal para el Preprocesamiento y Aumento de Datos
 Finca Alvizua - Dataset de Café para YOLO
 """
 
-from src.configuracion import Configuracion
-from src.gestor_dataset import GestorDataset
+from entrenamiento.scripts.configuracion import Configuracion
+from entrenamiento.scripts.gestor_dataset import GestorDataset
 
 
 def ejecutar():

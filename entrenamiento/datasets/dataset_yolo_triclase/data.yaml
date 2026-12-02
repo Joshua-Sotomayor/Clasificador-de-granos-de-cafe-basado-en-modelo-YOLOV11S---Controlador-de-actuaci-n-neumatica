@@ -1,5 +1,5 @@
 # Configuración del Dataset Tri-Clase YOLO (Finca Alvizua)
-path: dataset_yolo_triclase
+path: entrenamiento/datasets/dataset_yolo_triclase
 train: images/train
 val: images/val
 

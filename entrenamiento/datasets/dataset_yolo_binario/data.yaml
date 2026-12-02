@@ -1,5 +1,5 @@
 # Configuración del Dataset Binario YOLO (Finca Alvizua)
-path: dataset_yolo_binario
+path: entrenamiento/datasets/dataset_yolo_binario
 train: images/train
 val: images/val
 

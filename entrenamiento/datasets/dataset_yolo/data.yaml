@@ -1,5 +1,5 @@
 # Configuración del Dataset para YOLO (Finca Alvizua - 640px)
-path: dataset_yolo
+path: entrenamiento/datasets/dataset_yolo
 train: images/train
 val: images/val
 

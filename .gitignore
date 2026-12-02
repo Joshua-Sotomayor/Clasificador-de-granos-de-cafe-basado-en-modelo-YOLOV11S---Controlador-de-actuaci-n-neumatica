@@ -19,18 +19,13 @@ htmlcov/
 
 # Directorios auxiliares excluidos de seguimiento
 artefactos_entrenamiento/
-instrucciones_SDD/
 
-# Datasets (imagenes y etiquetas procesadas)
-dataset_bruto/
-dataset_yolo/images/
-dataset_yolo/labels/
-dataset_yolo_800px/images/
-dataset_yolo_800px/labels/
-dataset_yolo_binario/images/
-dataset_yolo_binario/labels/
-dataset_yolo_triclase/images/
-dataset_yolo_triclase/labels/
+# Datasets (imagenes, etiquetas procesadas, datos brutos y archivos comprimidos)
+entrenamiento/datasets/*/images/
+entrenamiento/datasets/*/labels/
+entrenamiento/datasets/dataset_yolo_triclase_v12/
+entrenamiento/datasets/dataset_bruto/
+entrenamiento/datasets/*.zip
 
 # Archivos del sistema operativo
 .DS_Store
@@ -44,8 +39,7 @@ Thumbs.db
 
 # Almacenamiento local SQLite y buffers temporales
 storage/*.db
-storage/*.db-wal
-storage/*.db-shm
+storage/*.db*
 storage/*.json
 storage/*.tmp
 *.db
@@ -54,7 +48,7 @@ storage/*.tmp
 ESP32-Esclavo-MOPI/.pio/
 ESP32-Esclavo-MOPI/.vscode/
 
-# Archivos de documentacion
-CONFIGURACION_HARDWARE.md
-estado del arte del proyecto - V1.md
+# Documentacion local excluida y carpeta de redaccion
+docs/CONFIGURACION_HARDWARE.md
+legacy/documentos/estado del arte del proyecto - V1.md
 Redaccion_Moppi/

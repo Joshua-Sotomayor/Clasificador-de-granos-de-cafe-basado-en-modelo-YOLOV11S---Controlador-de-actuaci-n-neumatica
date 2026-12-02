@@ -9,10 +9,10 @@ import tempfile
 import numpy as np
 import cv2
 
-from src.configuracion import Configuracion
-from src.procesador_imagen import ProcesadorImagen
-from src.aumentador_datos import AumentadorDatos
-from src.gestor_dataset import GestorDataset
+from entrenamiento.scripts.configuracion import Configuracion
+from entrenamiento.scripts.procesador_imagen import ProcesadorImagen
+from entrenamiento.scripts.aumentador_datos import AumentadorDatos
+from entrenamiento.scripts.gestor_dataset import GestorDataset
 
 
 def probar_configuracion():
