@@ -99,3 +99,10 @@ O mediante el ejecutor integrado de la suite:
 ```bash
 python tests/run_all_tests.py
 ```
+
+#### Composicion de la Suite de Pruebas (`98` pruebas en `14` archivos)
+
+Al ejecutar `pytest tests -v`, se validan de forma integrada dos grupos de pruebas sobre los mismos `14` modulos de prueba para asegurar que no existan regresiones sobre la linea base documentada:
+
+- **Linea base documentada en la tesis (`85` pruebas en `14` modulos):** constituye la suite oficial reportada en el Capitulo IV del documento de investigacion (`100 %` de aprobacion y `77.96 %` de cobertura).
+- **Pruebas complementarias de regresion (`+13` pruebas, total `98`):** casos adicionales incorporados tras los ajustes de mantenimiento y endurecimiento de codigo (CLAHE configurable apagado por defecto, volteo de camara secundaria sin doble inversion, desacoplamiento de FPS por evento, homologacion cinematica a `2.61 m/s` y eliminacion del fallback automatico a simulacion cuando no hay camara fisica).
