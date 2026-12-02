@@ -10,6 +10,7 @@ Arquitectura de Doble Cámara Maestro-Esclavo y Doble Hilo:
 """
 
 import os
+import math
 import cv2
 import base64
 import time
@@ -17,6 +18,85 @@ import threading
 import queue
 import numpy as np
 from typing import Dict, Any, List, Optional, Union, Tuple, Callable
+
+
+# =====================================================================
+# HELPERS DE LECTURA SEGURA DE VARIABLES DE ENTORNO
+# =====================================================================
+def _leer_bool_env(nombre: str, default: bool) -> bool:
+    """Lee una variable de entorno booleana con respaldo seguro al valor por defecto."""
+    raw = os.getenv(nombre)
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "si"):
+        return True
+    if val in ("0", "false", "no"):
+        return False
+    return default
+
+
+def _leer_float_env(nombre: str, default: float) -> float:
+    """Lee una variable de entorno flotante con parseo seguro y respaldo al valor por defecto."""
+    raw = os.getenv(nombre)
+    if raw is None or not raw.strip():
+        return float(default)
+    try:
+        valor = float(raw.strip())
+        if math.isnan(valor) or math.isinf(valor):
+            return float(default)
+        return valor
+    except (ValueError, TypeError):
+        return float(default)
+
+
+def _leer_tile_grid_env(nombre: str, default: Tuple[int, int] = (8, 8)) -> Tuple[int, int]:
+    """
+    Lee el tamano de grilla CLAHE desde variable de entorno.
+    Acepta formatos '8,8', '8x8' o '8', validando enteros >= 1 con respaldo seguro.
+    """
+    raw = os.getenv(nombre)
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if not val:
+        return default
+    try:
+        if "," in val:
+            partes = [p.strip() for p in val.split(",")]
+            if len(partes) != 2:
+                return default
+            w, h = int(partes[0]), int(partes[1])
+        elif "x" in val:
+            partes = [p.strip() for p in val.split("x")]
+            if len(partes) != 2:
+                return default
+            w, h = int(partes[0]), int(partes[1])
+        else:
+            n = int(val)
+            w, h = n, n
+        if w >= 1 and h >= 1:
+            return (w, h)
+    except (ValueError, TypeError):
+        pass
+    return default
+
+
+def _leer_modo_volteo_inferior_env(default: str = "logico") -> str:
+    """
+    Lee el modo de volteo para la camara inferior ('logico' o 'imagen', case-insensitive).
+    Retorna 'logico' ante valores desconocidos.
+    """
+    default_norm = default.strip().lower() if isinstance(default, str) else "logico"
+    if default_norm not in ("logico", "imagen"):
+        default_norm = "logico"
+    raw = os.getenv("MOPI_VOLTEO_INFERIOR")
+    if raw is None:
+        return default_norm
+    val = raw.strip().lower()
+    if val in ("logico", "imagen"):
+        return val
+    return "logico"
 
 
 # =====================================================================
@@ -30,11 +110,27 @@ NUM_CARRILES_ACTUACION: int = 4  # 4 carriles virtuales para la neumática
 ANCHO_CARRIL_PX: int = 160       # canal = int(x_center // 160)
 LINEA_DISPARO_Y: int = 500       # Y = 500 coordenada de activación para válvulas ESP32
 
-BELT_SPEED_M_S_DEFAULT: float = float(os.getenv("BELT_SPEED_M_S", "1.5"))
+# Homologacion cinematica (rampa de 0.480 m a 60 grados: 2.0-3.0 m/s, ~2.5 m/s DEM)
+BELT_SPEED_M_S_DEFAULT: float = float(os.getenv("BELT_SPEED_M_S", "2.61"))
 PIXELS_PER_METER_Y_DEFAULT: float = float(os.getenv("PIXELS_PER_METER_Y", "6400"))
 Y_NOZZLE_PX_DEFAULT: int = int(os.getenv("Y_NOZZLE_PX", "530"))
 VALVE_RESPONSE_TIME_MS_DEFAULT: float = float(os.getenv("VALVE_RESPONSE_TIME_MS", "3.0"))
 RUTA_CONFIG_MAQUINA_DEFAULT: str = os.path.join(os.path.dirname(__file__), "..", "storage", "config_maquina.json")
+
+# Normalizacion CLAHE configurable (apagada por defecto para preservar velocidad)
+MOPI_USAR_CLAHE_DEFAULT: bool = _leer_bool_env("MOPI_USAR_CLAHE", False)
+MOPI_CLAHE_CLIP_LIMIT_DEFAULT: float = _leer_float_env("MOPI_CLAHE_CLIP_LIMIT", 2.0)
+MOPI_CLAHE_TILE_GRID_DEFAULT: Tuple[int, int] = _leer_tile_grid_env("MOPI_CLAHE_TILE_GRID", (8, 8))
+
+# Modo de volteo horizontal de camara secundaria sin doble inversion:
+# - "logico" (por defecto, menor costo computacional): invierte coordenadas x_inv = ancho - x
+#   y canal_inv = 3 - canal en la fusion OR, sin copiar ni voltear el tensor de imagen.
+# - "imagen": aplica cv2.flip(frame, 1) sobre el fotograma inferior y desactiva la inversion
+#   de coordenadas en la fusion OR para garantizar matematicamente cero doble inversion.
+MOPI_VOLTEO_INFERIOR_DEFAULT: str = _leer_modo_volteo_inferior_env("logico")
+
+# Limite opcional de FPS para el hilo de inferencia (0.0 = sin techo rigido)
+MOPI_FPS_LIMITE_DEFAULT: float = _leer_float_env("MOPI_FPS_LIMITE", 0.0)
 
 
 def calcular_desplazamiento_cinematico(
@@ -118,6 +214,8 @@ def fusionar_detecciones_doble_camara(
     detecciones_bottom: List[Dict[str, Any]],
     tolerancia_x_px: int = CAMERA_MATCHING_X_TOLERANCE_PX_DEFAULT,
     tolerancia_y_px: int = 80,
+    invertir_x_bottom: bool = False,
+    ancho_frame_px: int = ANCHO_BANDA_PX,
 ) -> List[Dict[str, Any]]:
     """
     Fusión Lógica Booleana OR Inclusivo para Doble Cámara Maestro-Esclavo.
@@ -131,11 +229,17 @@ def fusionar_detecciones_doble_camara(
       (y |Y_top - Y_bottom| <= tolerancia_y_px cuando hay coordenada Y disponible),
       transfiere su diagnóstico de anomalía al grano maestro correspondiente.
     - La cámara inferior NUNCA calcula línea de disparo ni emite órdenes a ESP32.
+    - Si invertir_x_bottom=True (modo "logico"), invierte x_bot = ancho_frame_px - x_raw
+      y canal_bot = (NUM_CARRILES_ACTUACION - 1) - canal_raw solo para el emparejamiento,
+      evitando copiar o voltear el tensor de imagen. Con invertir_x_bottom=False
+      (por defecto, o modo "imagen" tras cv2.flip), compara coordenadas directas.
 
     :param detecciones_top: Detecciones de cara dorsal (Maestro).
     :param detecciones_bottom: Detecciones de cara ventral (Esclavo).
     :param tolerancia_x_px: Ventana de tolerancia horizontal en píxeles.
     :param tolerancia_y_px: Ventana de tolerancia vertical en píxeles.
+    :param invertir_x_bottom: Invierte X y canal de detecciones inferiores en fusion logica.
+    :param ancho_frame_px: Ancho del fotograma inferior en pixeles para la inversion logica.
     :return: Lista de detecciones maestras consolidadas con diagnóstico fusionado.
     """
     bottom_disponibles = list(detecciones_bottom)
@@ -150,11 +254,19 @@ def fusionar_detecciones_doble_camara(
         menor_distancia = float("inf")
 
         for idx, grano_bot in enumerate(bottom_disponibles):
-            canal_bot = grano_bot.get("canal", asignar_canal(grano_bot.get("x_center", 0)))
+            x_raw = grano_bot.get("x_center", 0)
+            if invertir_x_bottom:
+                x_bot = ancho_frame_px - x_raw
+                canal_raw = grano_bot.get("canal", asignar_canal(x_raw))
+                canal_bot = max(0, min((NUM_CARRILES_ACTUACION - 1) - canal_raw, NUM_CARRILES_ACTUACION - 1))
+            else:
+                x_bot = x_raw
+                canal_bot = grano_bot.get("canal", asignar_canal(x_raw))
+
             if canal_bot != canal_top:
                 continue
 
-            delta_x = abs(grano_bot.get("x_center", 0) - x_top)
+            delta_x = abs(x_bot - x_top)
             if delta_x > tolerancia_x_px:
                 continue
 
@@ -452,7 +564,7 @@ class YOLODetector:
 
         # Cinemática de banda transportadora y actuación predictiva
         self.ruta_config_maquina = os.path.abspath(RUTA_CONFIG_MAQUINA_DEFAULT)
-        self.belt_speed_m_s = BELT_SPEED_M_S_DEFAULT
+        self.belt_speed_m_s = _leer_float_env("BELT_SPEED_M_S", BELT_SPEED_M_S_DEFAULT)
         self.pixels_per_meter_y = PIXELS_PER_METER_Y_DEFAULT
         self.y_nozzle_px = Y_NOZZLE_PX_DEFAULT
         self.valvula_latencia_ms = VALVE_RESPONSE_TIME_MS_DEFAULT
@@ -463,18 +575,27 @@ class YOLODetector:
         # Cargar configuración persistida o calcular por defecto
         self._cargar_config_maquina(linea_disparo_param=linea_disparo_y)
 
-        # Estado del detector
+        # Estado del detector y eventos de sincronizacion sin espera activa
         self._ejecutando = False
         self._pausado = False
         self.clasificacion_activa = False
         self._solicitud_cambio_fuente: Optional[Union[int, str]] = None
         self._solicitud_cambio_fuentes: Optional[Tuple[Union[int, str], Union[int, str]]] = None
         self._lock = threading.RLock()
+        self._evento_nuevo_frame = threading.Event()
+        self._evento_detener = threading.Event()
 
         # Modelo YOLO compartido globalmente (mismo modelo para ambas cámaras)
         self.modelo = None
         self.modo_simulado = False
-        self.usar_clahe: bool = True
+        self.usar_clahe: bool = _leer_bool_env("MOPI_USAR_CLAHE", False)
+        self.clahe_clip_limit: float = _leer_float_env("MOPI_CLAHE_CLIP_LIMIT", 2.0)
+        self.clahe_tile_grid: Tuple[int, int] = _leer_tile_grid_env("MOPI_CLAHE_TILE_GRID", (8, 8))
+        # Modos soportados para MOPI_VOLTEO_INFERIOR:
+        # - "logico": invierte X y canal en la fusion OR sin voltear ni copiar el frame.
+        # - "imagen": aplica cv2.flip(frame, 1) una sola vez y desactiva inversion en fusion.
+        self.modo_volteo_inferior: str = _leer_modo_volteo_inferior_env("logico")
+        self.fps_limite_inferencia: float = _leer_float_env("MOPI_FPS_LIMITE", 0.0)
         self.imgsz_inferencia: int = 640
         self._inicializar_modelo()
 
@@ -491,6 +612,7 @@ class YOLODetector:
 
         self._latencia_inferencia_ms: float = 0.0
         self._fps_captura: float = 30.0
+        self._fps_inferencia: float = 0.0
         self._hilo_captura: Optional[threading.Thread] = None
         self._hilo_inferencia: Optional[threading.Thread] = None
 
@@ -697,6 +819,8 @@ class YOLODetector:
             self._ejecutando = True
             self._pausado = False
             self.clasificacion_activa = False
+            self._evento_detener.clear()
+            self._evento_nuevo_frame.clear()
 
             # Iniciar hilo 1: Captura de Video continua sincronizada a 30 FPS
             self._hilo_captura = threading.Thread(
@@ -721,6 +845,7 @@ class YOLODetector:
             self.seguidor_granos.reset()
             self.clasificacion_activa = True
             self._pausado = False
+            self._evento_nuevo_frame.set()
 
     def pausar(self) -> None:
         """Pausa la clasificación y detiene la inferencia de YOLO (mantiene preview de cámaras)."""
@@ -730,11 +855,14 @@ class YOLODetector:
             self._ultimas_detecciones_top = []
             self._ultimas_detecciones_bottom = []
             self._latencia_inferencia_ms = 0.0
+            self._fps_inferencia = 0.0
+            self._evento_nuevo_frame.set()
 
     def reanudar(self) -> None:
         """Reanuda la clasificación activa con YOLO."""
         with self._lock:
             self.clasificacion_activa = True
+            self._evento_nuevo_frame.set()
 
     def detener_clasificacion(self) -> None:
         """Detiene la clasificación activa volviendo al modo preview."""
@@ -745,6 +873,8 @@ class YOLODetector:
             self._ultimas_detecciones_top = []
             self._ultimas_detecciones_bottom = []
             self._latencia_inferencia_ms = 0.0
+            self._fps_inferencia = 0.0
+            self._evento_nuevo_frame.set()
 
     def detener(self) -> None:
         """Detiene completamente la captura y libera el hardware de ambas cámaras."""
@@ -752,6 +882,8 @@ class YOLODetector:
             self._ejecutando = False
             self._pausado = False
             self.clasificacion_activa = False
+            self._evento_detener.set()
+            self._evento_nuevo_frame.set()
 
         if self._hilo_captura and self._hilo_captura.is_alive():
             self._hilo_captura.join(timeout=1.0)
@@ -903,6 +1035,18 @@ class YOLODetector:
 
             self._cap = None
 
+    def _preparar_frame_inferior(self, frame_bottom: np.ndarray) -> np.ndarray:
+        """
+        Prepara el fotograma de la camara inferior segun MOPI_VOLTEO_INFERIOR:
+        - "imagen": aplica cv2.flip(frame_bottom, 1) una sola vez antes de inferencia y renderizado.
+        - "logico": retorna frame_bottom sin copiar ni voltear (la inversion ocurre en fusion OR).
+        """
+        if frame_bottom is None:
+            return frame_bottom
+        if getattr(self, "modo_volteo_inferior", "logico") == "imagen":
+            return cv2.flip(frame_bottom, 1)
+        return frame_bottom
+
     def _leer_frames_dual(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """Adquiere simultáneamente los fotogramas de la cámara superior e inferior."""
         frame_top = None
@@ -936,6 +1080,9 @@ class YOLODetector:
                         frame_bottom = self._generar_frame_sintetico_inferior()
                 except Exception:
                     frame_bottom = self._generar_frame_sintetico_inferior()
+
+        if frame_bottom is not None:
+            frame_bottom = self._preparar_frame_inferior(frame_bottom)
 
         return frame_top, frame_bottom
 
@@ -1031,18 +1178,20 @@ class YOLODetector:
             # 1. Leer frames sincronizados
             frame_top, frame_bottom = self._leer_frames_dual()
             if frame_top is None:
-                time.sleep(0.02)
+                if self._evento_detener.wait(timeout=0.02):
+                    break
                 continue
             if frame_bottom is None:
-                frame_bottom = self._generar_frame_sintetico_inferior()
+                frame_bottom = self._preparar_frame_inferior(self._generar_frame_sintetico_inferior())
 
-            # Guardar frames para el hilo de inferencia
+            # Guardar ultimo frame disponible sin cola en RAM y despertar inferencia por evento
             with self._lock:
                 self._frame_top_reciente = frame_top.copy()
                 self._frame_bottom_reciente = frame_bottom.copy()
                 self._frame_reciente = frame_top.copy()
 
                 if self.clasificacion_activa:
+                    self._evento_nuevo_frame.set()
                     detecciones_actuales = [dict(d) for d in self._ultimas_detecciones]
                     detecciones_top_act = [dict(d) for d in self._ultimas_detecciones_top]
                     detecciones_bot_act = [dict(d) for d in self._ultimas_detecciones_bottom]
@@ -1119,28 +1268,41 @@ class YOLODetector:
                 self._ultimo_frame_top_render = frame_top_anotado
                 self._ultimo_frame_bottom_render = frame_bottom_anotado
 
-            # Controlar tasa de captura a ~30 FPS
-            tiempo_trabajo = time.perf_counter() - t_inicio
-            tiempo_dormir = max(0.001, (1.0 / 30.0) - tiempo_trabajo)
-            time.sleep(tiempo_dormir)
+            # Solo en modo puramente sintetico limitar a ~30 FPS para evitar 100% CPU en demo;
+            # con hardware real la captura fluye al ritmo nativo de la camara.
+            if self._cap_top is None and self._cap_bottom is None:
+                tiempo_trabajo = time.perf_counter() - t_inicio
+                tiempo_dormir = max(0.001, (1.0 / 30.0) - tiempo_trabajo)
+                self._evento_detener.wait(timeout=tiempo_dormir)
 
         self._liberar_camara()
 
     def _bucle_inferencia_yolo(self) -> None:
         """
-        Hilo 2: Ejecuta inferencia YOLO en paralelo para ambas cámaras cuando la clasificación está activa.
+        Hilo 2: Ejecuta inferencia YOLO por evento en paralelo para ambas cámaras
+        cuando la clasificación está activa, sin techo rígido salvo MOPI_FPS_LIMITE.
         Aplica la fusión lógica booleana OR inclusivo entre caras dorsal y ventral.
         """
+        ultimo_ciclo_t: Optional[float] = None
         while self._ejecutando:
+            # Esperar nuevo fotograma por evento (0 % CPU cuando no hay cuadros nuevos)
+            self._evento_nuevo_frame.wait(timeout=0.1)
+            if not self._ejecutando:
+                break
+
             if not self.clasificacion_activa:
                 with self._lock:
                     self._ultimas_detecciones = []
                     self._ultimas_detecciones_top = []
                     self._ultimas_detecciones_bottom = []
                     self._latencia_inferencia_ms = 0.0
-                time.sleep(0.05)
+                    self._fps_inferencia = 0.0
+                ultimo_ciclo_t = None
+                self._evento_nuevo_frame.clear()
                 continue
 
+            # Limpiar el evento ANTES de tomar el snapshot para no perder cuadros entrantes
+            self._evento_nuevo_frame.clear()
             frame_top_para_inferir = None
             frame_bottom_para_inferir = None
             with self._lock:
@@ -1150,7 +1312,6 @@ class YOLODetector:
                     frame_bottom_para_inferir = self._frame_bottom_reciente.copy()
 
             if frame_top_para_inferir is None:
-                time.sleep(0.03)
                 continue
 
             t0 = time.perf_counter()
@@ -1163,14 +1324,24 @@ class YOLODetector:
             else:
                 detecciones_bottom = []
 
-            # 3. Fusión Booleana OR Inclusivo
+            # 3. Fusión Booleana OR Inclusivo (inversion logica solo si modo == "logico")
             if not detecciones_top and detecciones_bottom and self._cap_top is None and self._cap_bottom is not None:
                 detecciones_fusionadas = [dict(d) for d in detecciones_bottom]
             else:
+                ancho_bot = (
+                    frame_bottom_para_inferir.shape[1]
+                    if frame_bottom_para_inferir is not None
+                    and hasattr(frame_bottom_para_inferir, "shape")
+                    and len(frame_bottom_para_inferir.shape) >= 2
+                    else ANCHO_BANDA_PX
+                )
+                invertir_en_fusion = getattr(self, "modo_volteo_inferior", "logico") == "logico"
                 detecciones_fusionadas = fusionar_detecciones_doble_camara(
                     detecciones_top,
                     detecciones_bottom,
                     tolerancia_x_px=self.tolerancia_x_match,
+                    invertir_x_bottom=invertir_en_fusion,
+                    ancho_frame_px=ancho_bot,
                 )
 
             # 4. Actualizar seguimiento de granos y disparo una única vez por ciclo real de inferencia
@@ -1179,6 +1350,13 @@ class YOLODetector:
 
             t1 = time.perf_counter()
             latencia_ms = (t1 - t0) * 1000.0
+            dt_ciclo = (
+                (t1 - ultimo_ciclo_t)
+                if (ultimo_ciclo_t is not None and (t1 - ultimo_ciclo_t) < 1.0)
+                else (t1 - t0)
+            )
+            ultimo_ciclo_t = t1
+            fps_inf = 1.0 / max(dt_ciclo, 1e-4)
 
             with self._lock:
                 self._ciclo_inferencia += 1
@@ -1186,14 +1364,21 @@ class YOLODetector:
                 self._ultimas_detecciones_top = detecciones_top
                 self._ultimas_detecciones_bottom = detecciones_bottom
                 self._latencia_inferencia_ms = latencia_ms
+                self._fps_inferencia = fps_inf
 
-            # Pequeña pausa para no saturar 100% el CPU
-            time.sleep(0.02)
+            if getattr(self, "fps_limite_inferencia", 0.0) > 0:
+                restante = (1.0 / self.fps_limite_inferencia) - (time.perf_counter() - t0)
+                if restante > 0:
+                    self._evento_detener.wait(timeout=restante)
 
     def _preprocesar_frame_inferencia(self, frame: np.ndarray) -> np.ndarray:
         """Aplica normalización lumínica CLAHE al fotograma antes de inferir si está habilitada."""
-        if getattr(self, "usar_clahe", True):
-            return aplicar_normalizacion_clahe(frame)
+        if getattr(self, "usar_clahe", False):
+            return aplicar_normalizacion_clahe(
+                frame,
+                clip_limit=getattr(self, "clahe_clip_limit", MOPI_CLAHE_CLIP_LIMIT_DEFAULT),
+                tile_grid_size=getattr(self, "clahe_tile_grid", MOPI_CLAHE_TILE_GRID_DEFAULT),
+            )
         return frame
 
     def _ejecutar_inferencia_sahi(
@@ -1736,9 +1921,14 @@ class YOLODetector:
                 cy_top = det_top.get("y_center", 320)
                 # Pequeña variación espacial delta_x <= 15 px (dentro de tolerancia_x 25 px)
                 delta_x = random.randint(-12, 12)
-                cx_bot = max(20, min(620, cx_top + delta_x))
+                if getattr(self, "modo_volteo_inferior", "logico") == "logico":
+                    canal_top = det_top.get("canal", asignar_canal(cx_top))
+                    cx_bot = max(20, min(ANCHO_BANDA_PX - 20, (ANCHO_BANDA_PX - cx_top) + delta_x))
+                    canal = max(0, min((NUM_CARRILES_ACTUACION - 1) - canal_top, NUM_CARRILES_ACTUACION - 1))
+                else:
+                    cx_bot = max(20, min(ANCHO_BANDA_PX - 20, cx_top + delta_x))
+                    canal = asignar_canal(cx_bot)
                 cy_bot = max(20, min(620, cy_top + random.randint(-15, 15)))
-                canal = asignar_canal(cx_bot)
 
                 top_es_def = det_top.get("es_defecto", False)
                 if self.es_modo_13clases:
@@ -1802,21 +1992,51 @@ class YOLODetector:
 
     def _procesar_frame(self, frame: np.ndarray) -> tuple:
         """Compatibilidad para tests unitarios."""
+        frame_bottom_prep = self._preparar_frame_inferior(frame)
         dets_top = self._ejecutar_inferencia(frame)
-        dets_bot = self._ejecutar_inferencia_bottom(frame, dets_top)
-        dets_fused = fusionar_detecciones_doble_camara(dets_top, dets_bot, self.tolerancia_x_match)
+        dets_bot = self._ejecutar_inferencia_bottom(frame_bottom_prep, dets_top)
+        ancho_bot = (
+            frame_bottom_prep.shape[1]
+            if frame_bottom_prep is not None and hasattr(frame_bottom_prep, "shape") and len(frame_bottom_prep.shape) >= 2
+            else ANCHO_BANDA_PX
+        )
+        invertir_en_fusion = getattr(self, "modo_volteo_inferior", "logico") == "logico"
+        dets_fused = fusionar_detecciones_doble_camara(
+            dets_top,
+            dets_bot,
+            self.tolerancia_x_match,
+            invertir_x_bottom=invertir_en_fusion,
+            ancho_frame_px=ancho_bot,
+        )
         self._evaluar_disparo_esp32(dets_fused)
         dibujado = self._dibujar_detecciones(frame, dets_fused)
         return dets_fused, dibujado
 
     def _procesar_frame_dual(self, frame_top: np.ndarray, frame_bottom: np.ndarray) -> tuple:
         """Procesamiento síncrono para inspección dual y tests unitarios."""
+        frame_bottom_prep = self._preparar_frame_inferior(frame_bottom) if frame_bottom is not None else None
         dets_top = self._ejecutar_inferencia(frame_top)
-        dets_bot = self._ejecutar_inferencia_bottom(frame_bottom, dets_top)
-        dets_fused = fusionar_detecciones_doble_camara(dets_top, dets_bot, self.tolerancia_x_match)
+        dets_bot = self._ejecutar_inferencia_bottom(frame_bottom_prep, dets_top) if frame_bottom_prep is not None else []
+        ancho_bot = (
+            frame_bottom_prep.shape[1]
+            if frame_bottom_prep is not None and hasattr(frame_bottom_prep, "shape") and len(frame_bottom_prep.shape) >= 2
+            else ANCHO_BANDA_PX
+        )
+        invertir_en_fusion = getattr(self, "modo_volteo_inferior", "logico") == "logico"
+        dets_fused = fusionar_detecciones_doble_camara(
+            dets_top,
+            dets_bot,
+            self.tolerancia_x_match,
+            invertir_x_bottom=invertir_en_fusion,
+            ancho_frame_px=ancho_bot,
+        )
         self._evaluar_disparo_esp32(dets_fused)
         dibujado_top = self._dibujar_detecciones(frame_top, dets_fused)
-        dibujado_bot = self._dibujar_detecciones_inferior(frame_bottom, dets_bot)
+        dibujado_bot = (
+            self._dibujar_detecciones_inferior(frame_bottom_prep, dets_bot)
+            if frame_bottom_prep is not None
+            else None
+        )
         return dets_fused, dibujado_top, dibujado_bot
 
     def obtener_frame_renderizado_dual(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], float]:

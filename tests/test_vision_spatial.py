@@ -34,6 +34,8 @@ from storage.database import DatabaseManager, GestorLotes
 class TestVisionSpatial(unittest.TestCase):
     def setUp(self):
         self.detector = YOLODetector(fuente_video="demo", resolucion_captura=(640, 640))
+        # Fijar linea de disparo estandar para aislar las pruebas espaciales de config_maquina.json
+        self.detector.linea_disparo_y = LINEA_DISPARO_Y
 
     def tearDown(self):
         self.detector.detener()

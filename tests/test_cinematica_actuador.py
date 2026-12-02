@@ -10,10 +10,15 @@ import json
 import unittest
 import tempfile
 import shutil
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from core.detector import YOLODetector, calcular_desplazamiento_cinematico
+from core.detector import (
+    YOLODetector,
+    BELT_SPEED_M_S_DEFAULT,
+    calcular_desplazamiento_cinematico,
+)
 
 
 class TestCinematicaActuador(unittest.TestCase):
@@ -124,6 +129,34 @@ class TestCinematicaActuador(unittest.TestCase):
         with open(self.ruta_config, "r", encoding="utf-8") as f:
             datos = json.load(f)
         self.assertEqual(datos["posicion_camara_invertida"], not inicial)
+
+    def test_velocidad_banda_homologada_default(self):
+        """Valida BELT_SPEED_M_S_DEFAULT == 2.61 y calculo nominal con t=3.0 ms, PPM=6400, y_nozzle=530."""
+        self.assertAlmostEqual(BELT_SPEED_M_S_DEFAULT, 2.61, places=4)
+        delta_y, y_trigger = calcular_desplazamiento_cinematico(
+            valvula_latencia_ms=3.0,
+            belt_speed_m_s=BELT_SPEED_M_S_DEFAULT,
+            pixels_per_meter_y=6400.0,
+            y_nozzle_px=530,
+        )
+        self.assertAlmostEqual(delta_y, 50.112, places=3)
+        self.assertEqual(y_trigger, 480)
+
+    def test_configurabilidad_belt_speed_env(self):
+        """Verifica que BELT_SPEED_M_S configure la velocidad en YOLODetector con respaldo seguro."""
+        with patch.dict(os.environ, {"BELT_SPEED_M_S": "2.85"}):
+            detector_custom = YOLODetector(
+                ruta_modelo="models/inexistente.pt",
+                fuente_video="demo",
+            )
+            self.assertAlmostEqual(detector_custom.belt_speed_m_s, 2.85, places=4)
+
+        with patch.dict(os.environ, {"BELT_SPEED_M_S": "valor_invalido"}):
+            detector_fallback = YOLODetector(
+                ruta_modelo="models/inexistente.pt",
+                fuente_video="demo",
+            )
+            self.assertAlmostEqual(detector_fallback.belt_speed_m_s, BELT_SPEED_M_S_DEFAULT, places=4)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import sys
 import unittest
 import queue
 import time
+from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -323,6 +324,137 @@ class TestDualCameraVision(unittest.TestCase):
         self.assertEqual([d["id_seguimiento"] for d in frame_con_negro[1:]], ids_sanos)
         for d_sano in frame_con_negro[1:]:
             self.assertFalse(d_sano["es_defecto"])
+
+    def test_volteo_inferior_modo_logico(self):
+        """
+        Valida MOPI_VOLTEO_INFERIOR='logico':
+        - No invoca cv2.flip sobre el frame inferior.
+        - Invierte x_center y canal en fusionar_detecciones_doble_camara (invertir_x_bottom=True).
+        - No muta detecciones inferiores no emparejadas.
+        """
+        with patch.dict(os.environ, {"MOPI_VOLTEO_INFERIOR": "LOGICO"}):
+            det_logico = YOLODetector(
+                ruta_modelo="models/inexistente.pt",
+                fuente_video="demo",
+                cola_salida=queue.Queue(maxsize=2),
+            )
+        self.assertEqual(det_logico.modo_volteo_inferior, "logico")
+
+        frame_bot = np.zeros((640, 640, 3), dtype=np.uint8)
+        frame_bot[:, 0:50] = (10, 20, 30)
+        with patch("core.detector.cv2.flip") as mock_flip:
+            prep = det_logico._preparar_frame_inferior(frame_bot)
+            mock_flip.assert_not_called()
+        self.assertIs(prep, frame_bot)
+
+        dets_top = [{
+            "x_center": 100,
+            "y_center": 220,
+            "canal": 0,
+            "caja": (80, 200, 120, 240),
+            "es_defecto": False,
+            "nombre_clase": "Arabica_Bueno",
+        }]
+        dets_bot = [
+            {
+                "x_center": 540,  # 640 - 540 = 100
+                "y_center": 222,
+                "canal": 3,       # 3 - 3 = 0
+                "caja": (520, 202, 560, 242),
+                "es_defecto": True,
+                "nombre_clase": "Arabica_Brocado",
+            },
+            {
+                "x_center": 400,
+                "y_center": 400,
+                "canal": 2,
+                "caja": (380, 380, 420, 420),
+                "es_defecto": False,
+                "nombre_clase": "Arabica_Bueno",
+            },
+        ]
+        fused = fusionar_detecciones_doble_camara(
+            dets_top,
+            dets_bot,
+            tolerancia_x_px=25,
+            invertir_x_bottom=True,
+            ancho_frame_px=640,
+        )
+        self.assertTrue(fused[0]["match_bottom"])
+        self.assertTrue(fused[0]["es_defecto"])
+        self.assertEqual(fused[0]["origen_defecto"], "BOTTOM")
+        self.assertEqual(dets_bot[1]["x_center"], 400)
+        self.assertEqual(dets_bot[1]["canal"], 2)
+        self.assertFalse(dets_bot[1]["pareado_con_top"])
+
+        # En _procesar_frame_dual debe pasar invertir_x_bottom=True sin llamar cv2.flip
+        frame_top = np.zeros((640, 640, 3), dtype=np.uint8)
+        with patch("core.detector.cv2.flip") as mock_flip, \
+             patch("core.detector.fusionar_detecciones_doble_camara", wraps=fusionar_detecciones_doble_camara) as mock_fusion:
+            det_logico._procesar_frame_dual(frame_top, frame_bot)
+            mock_flip.assert_not_called()
+            self.assertTrue(mock_fusion.call_args.kwargs.get("invertir_x_bottom"))
+
+    def test_volteo_inferior_modo_imagen_sin_doble_inversion(self):
+        """
+        Valida MOPI_VOLTEO_INFERIOR='imagen':
+        - Aplica cv2.flip(frame, 1) una sola vez en _preparar_frame_inferior.
+        - Desactiva la inversion logica en fusionar_detecciones_doble_camara (invertir_x_bottom=False)
+          garantizando cero doble inversion.
+        """
+        with patch.dict(os.environ, {"MOPI_VOLTEO_INFERIOR": "ImAgEn"}):
+            det_img = YOLODetector(
+                ruta_modelo="models/inexistente.pt",
+                fuente_video="demo",
+                cola_salida=queue.Queue(maxsize=2),
+            )
+        self.assertEqual(det_img.modo_volteo_inferior, "imagen")
+
+        frame_bot = np.zeros((640, 640, 3), dtype=np.uint8)
+        frame_bot[:, 0:10] = (0, 255, 0)
+        frame_volteado = det_img._preparar_frame_inferior(frame_bot)
+        self.assertTrue(np.array_equal(frame_volteado[:, -10:], frame_bot[:, 0:10]))
+        self.assertTrue(np.array_equal(frame_volteado[:, 0:10], np.zeros((640, 10, 3), dtype=np.uint8)))
+
+        frame_top = np.zeros((640, 640, 3), dtype=np.uint8)
+        with patch("core.detector.cv2.flip", wraps=det_img._preparar_frame_inferior.__globals__["cv2"].flip) as mock_flip, \
+             patch("core.detector.fusionar_detecciones_doble_camara", wraps=fusionar_detecciones_doble_camara) as mock_fusion:
+            det_img._procesar_frame_dual(frame_top, frame_bot)
+            mock_flip.assert_called_once()
+            self.assertFalse(mock_fusion.call_args.kwargs.get("invertir_x_bottom"))
+
+    def test_simulacion_bottom_coherente_con_modo_volteo(self):
+        """Verifica que _simular_detecciones_bottom genere coordenadas espejo en 'logico' y directas en 'imagen'."""
+        dets_top = [{
+            "clase_id": 0,
+            "nombre_clase": "Arabica_Bueno",
+            "x_center": 100,
+            "y_center": 250,
+            "canal": 0,
+            "es_defecto": False,
+        }]
+        with patch("random.random", return_value=0.1), patch("random.randint", return_value=0):
+            with patch.dict(os.environ, {"MOPI_VOLTEO_INFERIOR": "logico"}):
+                det_l = YOLODetector(ruta_modelo="models/inexistente.pt", fuente_video="demo")
+                bot_l = det_l._simular_detecciones_bottom(dets_top, (640, 640, 3))
+                self.assertEqual(len(bot_l), 1)
+                self.assertEqual(bot_l[0]["x_center"], 540)
+                self.assertEqual(bot_l[0]["canal"], 3)
+                fused_l = fusionar_detecciones_doble_camara(
+                    [dict(dets_top[0])], bot_l, tolerancia_x_px=25, invertir_x_bottom=True, ancho_frame_px=640
+                )
+                self.assertTrue(fused_l[0]["match_bottom"])
+
+            with patch.dict(os.environ, {"MOPI_VOLTEO_INFERIOR": "imagen"}):
+                det_i = YOLODetector(ruta_modelo="models/inexistente.pt", fuente_video="demo")
+                bot_i = det_i._simular_detecciones_bottom(dets_top, (640, 640, 3))
+                self.assertEqual(len(bot_i), 1)
+                self.assertEqual(bot_i[0]["x_center"], 100)
+                self.assertEqual(bot_i[0]["canal"], 0)
+                fused_i = fusionar_detecciones_doble_camara(
+                    [dict(dets_top[0])], bot_i, tolerancia_x_px=25, invertir_x_bottom=False, ancho_frame_px=640
+                )
+                self.assertTrue(fused_i[0]["match_bottom"])
 
 
 
