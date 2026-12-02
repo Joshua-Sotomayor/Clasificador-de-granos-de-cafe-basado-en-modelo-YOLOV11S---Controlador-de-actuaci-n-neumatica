@@ -305,22 +305,24 @@ class VentanaAdvertenciaCamaras(ctk.CTkToplevel):
         if ninguna:
             titulo = "ADVERTENCIA: CÁMARAS NO DETECTADAS"
             desc = (
-                "No se ha detectado ninguna cámara transmitiendo video en vivo.\n\n"
-                "El sistema no podrá clasificar granos físicos sin cámaras ópticas.\n"
-                "¿Desea iniciar el proceso en modo simulación de todos modos?"
+                "No se ha detectado ninguna cámara física transmitiendo video en vivo.\n\n"
+                "Ambas vistas permanecerán sin señal (sin simulación automática).\n"
+                "¿Desea iniciar el proceso sin señal óptica de todos modos?"
             )
         elif not top_ok:
             titulo = "ADVERTENCIA: CÁMARA SUPERIOR NO DISPONIBLE"
             desc = (
                 "La CÁMARA SUPERIOR (Maestro / Control de disparo) no transmite video.\n\n"
-                "La sincronización de eyección neumática no tendrá referencia dorsal.\n"
+                "La vista superior permanecerá sin señal (sin simulación automática) y\n"
+                "la sincronización neumática no tendrá referencia dorsal.\n"
                 "¿Desea iniciar el proceso de todos modos?"
             )
         else:
             titulo = "ADVERTENCIA: CÁMARA INFERIOR NO DISPONIBLE"
             desc = (
                 "La CÁMARA INFERIOR (Esclavo / Inspección ventral) no transmite video.\n\n"
-                "La inspección de defectos se realizará únicamente sobre la cara dorsal.\n"
+                "El sistema operará únicamente con la cámara superior real y la vista\n"
+                "inferior permanecerá sin señal (sin simulación automática).\n"
                 "¿Desea iniciar el proceso de todos modos?"
             )
 

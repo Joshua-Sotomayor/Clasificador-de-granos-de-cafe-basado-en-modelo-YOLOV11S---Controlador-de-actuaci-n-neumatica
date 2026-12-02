@@ -99,6 +99,11 @@ def _leer_modo_volteo_inferior_env(default: str = "logico") -> str:
     return "logico"
 
 
+def _es_fuente_demo(fuente: Any) -> bool:
+    """Retorna True unicamente cuando la fuente fue configurada de forma explicita como demo."""
+    return str(fuente).strip().lower() in ("demo", "simulado", "synthetic")
+
+
 # =====================================================================
 # CONSTANTES DE MAPEO ESPACIAL, DOBLE CÁMARA Y ACTUACIÓN MECATRÓNICA
 # =====================================================================
@@ -541,7 +546,7 @@ class YOLODetector:
         # Configuración de Doble Cámara
         if fuente_video_top is not None:
             self.fuente_video_top = fuente_video_top
-        elif str(fuente_video).lower() in ("demo", "simulado", "synthetic"):
+        elif _es_fuente_demo(fuente_video):
             self.fuente_video_top = "demo"
         elif fuente_video != 0 and fuente_video is not None:
             self.fuente_video_top = fuente_video
@@ -550,7 +555,7 @@ class YOLODetector:
 
         if fuente_video_bottom is not None:
             self.fuente_video_bottom = fuente_video_bottom
-        elif str(fuente_video).lower() in ("demo", "simulado", "synthetic"):
+        elif _es_fuente_demo(fuente_video):
             self.fuente_video_bottom = "demo"
         else:
             self.fuente_video_bottom = CAMERA_SOURCE_BOTTOM_DEFAULT
@@ -622,6 +627,8 @@ class YOLODetector:
         self._cap = None  # Alias para retrocompatibilidad
         self._ultimo_frame_top_real_ts: float = 0.0
         self._ultimo_frame_bottom_real_ts: float = 0.0
+        self._frame_top_es_real: bool = False
+        self._frame_bottom_es_real: bool = False
 
     @property
     def ejecutando(self) -> bool:
@@ -931,13 +938,19 @@ class YOLODetector:
         except Exception:
             return False
 
+    @staticmethod
+    def _es_fuente_demo(fuente: Any) -> bool:
+        """Retorna True unicamente cuando la fuente fue configurada de forma explicita como demo."""
+        return _es_fuente_demo(fuente)
+
     def _abrir_camaras(self) -> bool:
         """Abre ambas cámaras web con backend DirectShow en Windows para latencia mínima."""
         with self._camera_lock:
             # 1. Cámara Superior (Maestro)
-            if str(self.fuente_video_top).lower() in ("demo", "simulado", "synthetic"):
-                print("[YOLODetector] Cámara Superior (Maestro) en modo simulación (demo).")
+            if _es_fuente_demo(self.fuente_video_top):
+                print("[YOLODetector] Cámara Superior (Maestro) en modo simulación explícito (demo).")
                 self._cap_top = None
+                self._frame_top_es_real = False
             else:
                 try:
                     src_top = int(self.fuente_video_top) if str(self.fuente_video_top).isdigit() else self.fuente_video_top
@@ -949,32 +962,39 @@ class YOLODetector:
                         self._cap_top = cv2.VideoCapture(src_top)
 
                     if not self._cap_top or not self._cap_top.isOpened():
-                        print(f"[YOLODetector] Cámara superior {self.fuente_video_top} no disponible. Usando generador demo.")
-                        self.fuente_video_top = "demo"
+                        print(f"[YOLODetector] Cámara superior {self.fuente_video_top} no disponible. Permanece sin señal (sin simulación automática).")
+                        if self._cap_top is not None:
+                            try:
+                                self._cap_top.release()
+                            except Exception:
+                                pass
                         self._cap_top = None
+                        self._frame_top_es_real = False
                     elif not self._probar_stream_real(self._cap_top):
-                        print(f"[YOLODetector] Cámara superior {self.fuente_video_top} no entrega video real (dispositivo virtual o sin señal). Usando generador demo.")
-                        self.fuente_video_top = "demo"
+                        print(f"[YOLODetector] Cámara superior {self.fuente_video_top} no entrega video real (dispositivo virtual o sin señal). Permanece sin señal (sin simulación automática).")
                         try:
                             self._cap_top.release()
                         except Exception:
                             pass
                         self._cap_top = None
+                        self._frame_top_es_real = False
                     else:
                         self._cap_top.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolucion_captura[0])
                         self._cap_top.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolucion_captura[1])
                         self._cap_top.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                         self._ultimo_frame_top_real_ts = time.time()
+                        self._frame_top_es_real = True
                         print(f"[YOLODetector] Cámara superior (Maestro) {src_top} abierta exitosamente.")
                 except Exception as e:
-                    print(f"[YOLODetector] Error al abrir cámara superior ({e}). Usando modo demo.")
-                    self.fuente_video_top = "demo"
+                    print(f"[YOLODetector] Error al abrir cámara superior ({e}). Permanece sin señal (sin simulación automática).")
                     self._cap_top = None
+                    self._frame_top_es_real = False
 
             # 2. Cámara Inferior (Esclavo)
-            if str(self.fuente_video_bottom).lower() in ("demo", "simulado", "synthetic"):
-                print("[YOLODetector] Cámara Inferior (Esclavo) en modo simulación (demo).")
+            if _es_fuente_demo(self.fuente_video_bottom):
+                print("[YOLODetector] Cámara Inferior (Esclavo) en modo simulación explícito (demo).")
                 self._cap_bottom = None
+                self._frame_bottom_es_real = False
             else:
                 try:
                     src_bot = int(self.fuente_video_bottom) if str(self.fuente_video_bottom).isdigit() else self.fuente_video_bottom
@@ -986,27 +1006,33 @@ class YOLODetector:
                         self._cap_bottom = cv2.VideoCapture(src_bot)
 
                     if not self._cap_bottom or not self._cap_bottom.isOpened():
-                        print(f"[YOLODetector] Cámara inferior {self.fuente_video_bottom} no disponible. Usando generador demo.")
-                        self.fuente_video_bottom = "demo"
+                        print(f"[YOLODetector] Cámara inferior {self.fuente_video_bottom} no disponible. Permanece sin señal (sin simulación automática).")
+                        if self._cap_bottom is not None:
+                            try:
+                                self._cap_bottom.release()
+                            except Exception:
+                                pass
                         self._cap_bottom = None
+                        self._frame_bottom_es_real = False
                     elif not self._probar_stream_real(self._cap_bottom):
-                        print(f"[YOLODetector] Cámara inferior {self.fuente_video_bottom} no entrega video real (dispositivo virtual o sin señal). Usando generador demo.")
-                        self.fuente_video_bottom = "demo"
+                        print(f"[YOLODetector] Cámara inferior {self.fuente_video_bottom} no entrega video real (dispositivo virtual o sin señal). Permanece sin señal (sin simulación automática).")
                         try:
                             self._cap_bottom.release()
                         except Exception:
                             pass
                         self._cap_bottom = None
+                        self._frame_bottom_es_real = False
                     else:
                         self._cap_bottom.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolucion_captura[0])
                         self._cap_bottom.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolucion_captura[1])
                         self._cap_bottom.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                         self._ultimo_frame_bottom_real_ts = time.time()
+                        self._frame_bottom_es_real = True
                         print(f"[YOLODetector] Cámara inferior (Esclavo) {src_bot} abierta exitosamente.")
                 except Exception as e:
-                    print(f"[YOLODetector] Error al abrir cámara inferior ({e}). Usando modo demo.")
-                    self.fuente_video_bottom = "demo"
+                    print(f"[YOLODetector] Error al abrir cámara inferior ({e}). Permanece sin señal (sin simulación automática).")
                     self._cap_bottom = None
+                    self._frame_bottom_es_real = False
 
             self._cap = self._cap_top
             self.es_dual_sincronizado = True
@@ -1034,6 +1060,8 @@ class YOLODetector:
                 self._cap_bottom = None
 
             self._cap = None
+            self._frame_top_es_real = False
+            self._frame_bottom_es_real = False
 
     def _preparar_frame_inferior(self, frame_bottom: np.ndarray) -> np.ndarray:
         """
@@ -1051,37 +1079,59 @@ class YOLODetector:
         """Adquiere simultáneamente los fotogramas de la cámara superior e inferior."""
         frame_top = None
         frame_bottom = None
+        bottom_aplicar_volteo = False
 
         with self._camera_lock:
             # 1. Lectura Superior (Maestro)
-            if str(self.fuente_video_top).lower() in ("demo", "simulado", "synthetic") or self._cap_top is None:
+            if _es_fuente_demo(self.fuente_video_top):
+                self._frame_top_es_real = False
                 frame_top = self._generar_frame_sintetico()
+            elif self._cap_top is None:
+                self._frame_top_es_real = False
+                frame_top = self._generar_frame_sin_senal("CAMARA SUPERIOR")
             else:
                 try:
                     ret, f_top = self._cap_top.read()
                     if ret and f_top is not None:
                         frame_top = f_top
+                        self._frame_top_es_real = True
                         self._ultimo_frame_top_real_ts = time.time()
                     else:
-                        frame_top = self._generar_frame_sintetico()
+                        self._frame_top_es_real = False
+                        frame_top = self._generar_frame_sin_senal("CAMARA SUPERIOR")
                 except Exception:
-                    frame_top = self._generar_frame_sintetico()
+                    self._frame_top_es_real = False
+                    frame_top = self._generar_frame_sin_senal("CAMARA SUPERIOR")
 
             # 2. Lectura Inferior (Esclavo)
-            if str(self.fuente_video_bottom).lower() in ("demo", "simulado", "synthetic") or self._cap_bottom is None:
+            if _es_fuente_demo(self.fuente_video_bottom):
+                self._frame_bottom_es_real = False
                 frame_bottom = self._generar_frame_sintetico_inferior()
+                bottom_aplicar_volteo = True
+            elif self._cap_bottom is None:
+                self._frame_bottom_es_real = False
+                frame_bottom = self._generar_frame_sin_senal("CAMARA INFERIOR")
+                bottom_aplicar_volteo = False
             else:
                 try:
                     ret, f_bot = self._cap_bottom.read()
                     if ret and f_bot is not None:
                         frame_bottom = f_bot
+                        self._frame_bottom_es_real = True
                         self._ultimo_frame_bottom_real_ts = time.time()
+                        bottom_aplicar_volteo = True
                     else:
-                        frame_bottom = self._generar_frame_sintetico_inferior()
+                        self._frame_bottom_es_real = False
+                        frame_bottom = self._generar_frame_sin_senal("CAMARA INFERIOR")
+                        bottom_aplicar_volteo = False
                 except Exception:
-                    frame_bottom = self._generar_frame_sintetico_inferior()
+                    self._frame_bottom_es_real = False
+                    frame_bottom = self._generar_frame_sin_senal("CAMARA INFERIOR")
+                    bottom_aplicar_volteo = False
 
-        if frame_bottom is not None:
+        # Aplicar volteo horizontal (si modo=="imagen") unicamente a frames reales o demo,
+        # nunca al cartel estatico de SIN SENAL para evitar texto invertido en espejo.
+        if frame_bottom is not None and bottom_aplicar_volteo:
             frame_bottom = self._preparar_frame_inferior(frame_bottom)
 
         return frame_top, frame_bottom
@@ -1092,8 +1142,8 @@ class YOLODetector:
         y transmitiendo fotogramas reales en vivo.
         """
         ahora = time.time()
-        es_demo_top = str(self.fuente_video_top).lower() in ("demo", "simulado", "synthetic")
-        es_demo_bottom = str(self.fuente_video_bottom).lower() in ("demo", "simulado", "synthetic")
+        es_demo_top = _es_fuente_demo(self.fuente_video_top)
+        es_demo_bottom = _es_fuente_demo(self.fuente_video_bottom)
 
         # Si aún no se han recibido frames del hilo pero los objetos de captura existen, intentar lectura rápida
         with self._camera_lock:
@@ -1182,7 +1232,13 @@ class YOLODetector:
                     break
                 continue
             if frame_bottom is None:
-                frame_bottom = self._preparar_frame_inferior(self._generar_frame_sintetico_inferior())
+                if _es_fuente_demo(self.fuente_video_bottom):
+                    frame_bottom = self._preparar_frame_inferior(self._generar_frame_sintetico_inferior())
+                else:
+                    frame_bottom = self._generar_frame_sin_senal("CAMARA INFERIOR")
+
+            es_top_disponible = _es_fuente_demo(self.fuente_video_top) or getattr(self, "_frame_top_es_real", False)
+            es_bot_disponible = _es_fuente_demo(self.fuente_video_bottom) or getattr(self, "_frame_bottom_es_real", False)
 
             # Guardar ultimo frame disponible sin cola en RAM y despertar inferencia por evento
             with self._lock:
@@ -1215,13 +1271,23 @@ class YOLODetector:
             if self.clasificacion_activa and (detecciones_actuales or detecciones_bot_act):
                 if detecciones_actuales and any("id_seguimiento" not in d for d in detecciones_actuales):
                     self._evaluar_disparo_esp32(detecciones_actuales)
-                frame_top_anotado = self._dibujar_detecciones(frame_top, detecciones_actuales)
-                frame_bottom_anotado = self._dibujar_detecciones_inferior(frame_bottom, detecciones_bot_act)
+                frame_top_anotado = (
+                    self._dibujar_detecciones(frame_top, detecciones_actuales)
+                    if es_top_disponible
+                    else frame_top.copy()
+                )
+                frame_bottom_anotado = (
+                    self._dibujar_detecciones_inferior(frame_bottom, detecciones_bot_act)
+                    if es_bot_disponible
+                    else frame_bottom.copy()
+                )
             else:
                 frame_top_anotado = frame_top.copy()
-                self._dibujar_guias_canales_y_disparo(frame_top_anotado)
+                if es_top_disponible:
+                    self._dibujar_guias_canales_y_disparo(frame_top_anotado)
                 frame_bottom_anotado = frame_bottom.copy()
-                self._dibujar_guias_canales_inferior(frame_bottom_anotado)
+                if es_bot_disponible:
+                    self._dibujar_guias_canales_inferior(frame_bottom_anotado)
 
             # 4. Telemetría y estado de válvula neumática
             valvula_activa = any(
@@ -1504,14 +1570,13 @@ class YOLODetector:
 
     def _ejecutar_inferencia(self, frame: np.ndarray) -> List[Dict[str, Any]]:
         """Ejecuta YOLO optimizado con resolución nativa (640) y normalización CLAHE sobre la cámara superior."""
-        es_top_demo = str(self.fuente_video_top).lower() in ("demo", "simulado", "synthetic")
-        es_bottom_demo = str(self.fuente_video_bottom).lower() in ("demo", "simulado", "synthetic")
+        es_top_demo = _es_fuente_demo(self.fuente_video_top)
+        if not es_top_demo and (self._cap_top is None or not getattr(self, "_frame_top_es_real", False)):
+            return []
+        if es_top_demo:
+            return self._simular_detecciones(frame.shape)
         if self.modo_simulado or self.modelo is None:
             return self._simular_detecciones(frame.shape)
-        if es_top_demo:
-            if es_bottom_demo and self._cap_bottom is None:
-                return self._simular_detecciones(frame.shape)
-            return []
 
         if self.modo_sahi:
             return self._ejecutar_inferencia_sahi(frame, es_bottom=False)
@@ -1556,14 +1621,13 @@ class YOLODetector:
         self, frame: np.ndarray, detecciones_top: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
         """Inferencia para la cámara inferior (reverso / ventral) con resolución nativa (640) y CLAHE."""
-        es_top_demo = str(self.fuente_video_top).lower() in ("demo", "simulado", "synthetic")
-        es_bottom_demo = str(self.fuente_video_bottom).lower() in ("demo", "simulado", "synthetic")
+        es_bottom_demo = _es_fuente_demo(self.fuente_video_bottom)
+        if not es_bottom_demo and (self._cap_bottom is None or not getattr(self, "_frame_bottom_es_real", False)):
+            return []
+        if es_bottom_demo:
+            return self._simular_detecciones_bottom(detecciones_top or [], frame.shape)
         if self.modo_simulado or self.modelo is None:
             return self._simular_detecciones_bottom(detecciones_top or [], frame.shape)
-        if es_bottom_demo:
-            if es_top_demo and self._cap_top is None:
-                return self._simular_detecciones_bottom(detecciones_top or [], frame.shape)
-            return []
 
         if self.modo_sahi:
             return self._ejecutar_inferencia_sahi(frame, es_bottom=True)
@@ -1836,6 +1900,27 @@ class YOLODetector:
         por lo que no se añade ninguna barra opaca que obstruya la visión.
         """
         return
+
+    def _generar_frame_sin_senal(self, etiqueta: str) -> np.ndarray:
+        """Genera un cartel estatico legible de sin senal cuando falta una camara fisica."""
+        w, h = self.resolucion_captura
+        frame = np.full((h, w, 3), (24, 24, 28), dtype=np.uint8)
+        cv2.rectangle(frame, (24, 24), (w - 24, h - 24), (72, 76, 84), 2)
+
+        titulo = f"{etiqueta} SIN SENAL"
+        subtitulo = "Sin camara fisica conectada"
+
+        (tw1, th1), _ = cv2.getTextSize(titulo, cv2.FONT_HERSHEY_SIMPLEX, 0.85, 2)
+        (tw2, th2), _ = cv2.getTextSize(subtitulo, cv2.FONT_HERSHEY_SIMPLEX, 0.60, 1)
+
+        x1 = max(28, (w - tw1) // 2)
+        y1 = max(th1 + 32, (h // 2) - 10)
+        x2 = max(28, (w - tw2) // 2)
+        y2 = min(h - 32, (h // 2) + th2 + 18)
+
+        cv2.putText(frame, titulo, (x1, y1), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (235, 238, 242), 2, cv2.LINE_AA)
+        cv2.putText(frame, subtitulo, (x2, y2), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (170, 176, 186), 1, cv2.LINE_AA)
+        return frame
 
     def _generar_frame_sintetico(self) -> np.ndarray:
         """Genera un fondo sintético animado para la cámara superior (Master)."""

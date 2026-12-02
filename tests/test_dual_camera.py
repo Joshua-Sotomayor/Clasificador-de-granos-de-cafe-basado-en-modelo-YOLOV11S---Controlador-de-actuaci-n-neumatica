@@ -456,6 +456,149 @@ class TestDualCameraVision(unittest.TestCase):
                 )
                 self.assertTrue(fused_i[0]["match_bottom"])
 
+    def test_camara_ausente_no_muta_a_demo(self):
+        """
+        Si falta una camara fisica (VideoCapture falla o _probar_stream_real retorna False),
+        fuente_video_top/bottom NO deben mutar a 'demo' y deben quedar sin senal.
+        """
+        class _FakeCapCerrada:
+            def isOpened(self):
+                return False
+            def release(self):
+                pass
+
+        class _FakeCapSinStream:
+            def isOpened(self):
+                return True
+            def release(self):
+                pass
+
+        det = YOLODetector(
+            ruta_modelo="models/inexistente.pt",
+            fuente_video_top=0,
+            fuente_video_bottom=1,
+            cola_salida=queue.Queue(maxsize=2),
+        )
+        # Caso 1: VideoCapture no abre ninguna camara
+        with patch("core.detector.cv2.VideoCapture", return_value=_FakeCapCerrada()):
+            det._abrir_camaras()
+        self.assertEqual(det.fuente_video_top, 0)
+        self.assertEqual(det.fuente_video_bottom, 1)
+        self.assertIsNone(det._cap_top)
+        self.assertIsNone(det._cap_bottom)
+        estado = det.verificar_estado_camaras()
+        self.assertFalse(estado["top_ok"])
+        self.assertFalse(estado["bottom_ok"])
+        self.assertFalse(estado["es_demo_top"])
+        self.assertFalse(estado["es_demo_bottom"])
+
+        # Caso 2: Abre pero _probar_stream_real retorna False (driver virtual sin video)
+        with patch("core.detector.cv2.VideoCapture", return_value=_FakeCapSinStream()), \
+             patch.object(det, "_probar_stream_real", return_value=False):
+            det._abrir_camaras()
+        self.assertEqual(det.fuente_video_top, 0)
+        self.assertEqual(det.fuente_video_bottom, 1)
+        self.assertIsNone(det._cap_top)
+        self.assertIsNone(det._cap_bottom)
+
+    def test_frame_sin_senal_y_sin_volteo_en_modo_imagen(self):
+        """
+        Con MOPI_VOLTEO_INFERIOR='imagen' y camara inferior fisica ausente,
+        _leer_frames_dual() entrega el cartel estatico de SIN SENAL sin cv2.flip
+        y marca _frame_bottom_es_real == False.
+        """
+        with patch.dict(os.environ, {"MOPI_VOLTEO_INFERIOR": "imagen"}):
+            det = YOLODetector(
+                ruta_modelo="models/inexistente.pt",
+                fuente_video_top=0,
+                fuente_video_bottom=1,
+                cola_salida=queue.Queue(maxsize=2),
+            )
+        det._cap_top = None
+        det._cap_bottom = None
+
+        cartel_esperado = det._generar_frame_sin_senal("CAMARA INFERIOR")
+        with patch.object(det, "_generar_frame_sintetico_inferior") as mock_sint, \
+             patch("core.detector.cv2.flip") as mock_flip:
+            frame_top, frame_bot = det._leer_frames_dual()
+            mock_sint.assert_not_called()
+            mock_flip.assert_not_called()
+
+        self.assertFalse(det._frame_top_es_real)
+        self.assertFalse(det._frame_bottom_es_real)
+        self.assertIsNotNone(frame_top)
+        self.assertIsNotNone(frame_bot)
+        self.assertTrue(np.array_equal(frame_bot, cartel_esperado))
+
+    def test_cero_inferencia_en_camara_ausente_y_fusion_or_solo_superior(self):
+        """
+        Cuando una camara fisica no tiene senal real, no se ejecuta modelo ni simulacion
+        sobre su cartel de SIN SENAL y la fusion OR opera con la camara superior real.
+        """
+        det = YOLODetector(
+            ruta_modelo="models/inexistente.pt",
+            fuente_video_top=0,
+            fuente_video_bottom=1,
+            cola_salida=queue.Queue(maxsize=2),
+        )
+        frame_dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+
+        # Camara inferior ausente (aunque hubiera un modelo cargado)
+        det.modelo = object()
+        det.modo_simulado = False
+        det._cap_bottom = None
+        det._frame_bottom_es_real = False
+        with patch.object(det, "_simular_detecciones_bottom") as mock_sim_bot:
+            res_bot = det._ejecutar_inferencia_bottom(frame_dummy, [{"x_center": 100, "y_center": 200, "canal": 0}])
+            mock_sim_bot.assert_not_called()
+        self.assertEqual(res_bot, [])
+
+        # Fusion OR sigue operando normalmente con las detecciones de la camara superior
+        dets_top = [{
+            "x_center": 200,
+            "y_center": 520,
+            "canal": 1,
+            "caja": (180, 500, 220, 540),
+            "es_defecto": True,
+            "nombre_clase": "Grano_Defecto",
+        }]
+        fused = fusionar_detecciones_doble_camara(dets_top, res_bot, tolerancia_x_px=25, invertir_x_bottom=True)
+        self.assertEqual(len(fused), 1)
+        self.assertTrue(fused[0]["es_defecto"])
+        self.assertFalse(fused[0]["match_bottom"])
+        self.assertEqual(fused[0]["origen_defecto"], "TOP")
+
+        # Regla simetrica para camara superior ausente
+        det._cap_top = None
+        det._frame_top_es_real = False
+        with patch.object(det, "_simular_detecciones") as mock_sim_top:
+            res_top = det._ejecutar_inferencia(frame_dummy)
+            mock_sim_top.assert_not_called()
+        self.assertEqual(res_top, [])
+
+    def test_modo_demo_explicito_sigue_activo(self):
+        """El modo 'demo' explicito continua entregando frames sinteticos y detecciones simuladas."""
+        det = YOLODetector(
+            ruta_modelo="models/inexistente.pt",
+            fuente_video="demo",
+            cola_salida=queue.Queue(maxsize=2),
+        )
+        det._abrir_camaras()
+        estado = det.verificar_estado_camaras()
+        self.assertTrue(estado["es_demo_top"])
+        self.assertTrue(estado["es_demo_bottom"])
+
+        with patch.object(det, "_generar_frame_sin_senal") as mock_sin_senal:
+            frame_top, frame_bot = det._leer_frames_dual()
+            mock_sin_senal.assert_not_called()
+        self.assertIsNotNone(frame_top)
+        self.assertIsNotNone(frame_bot)
+
+        dets_top = det._ejecutar_inferencia(frame_top)
+        self.assertGreater(len(dets_top), 0)
+        dets_bot = det._ejecutar_inferencia_bottom(frame_bot, dets_top)
+        self.assertEqual(len(dets_bot), len(dets_top))
+
 
 
 
