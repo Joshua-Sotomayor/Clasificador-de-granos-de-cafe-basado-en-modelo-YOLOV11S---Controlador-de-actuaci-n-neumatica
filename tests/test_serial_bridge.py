@@ -4,7 +4,7 @@ Verifica:
 1. Formato y serialización estricta de tramas (ACT:0 a ACT:3, STOP, PING).
 2. Comportamiento asíncrono y no bloqueante de la cola concurrente.
 3. Conmutación a modo simulación / virtual ante ausencia de puerto físico.
-4. Captura de fallas del presostato (ERR:PRESSURE_FAULT) y persistencia en SQLite (ALARM).
+7. Captura de fallas de los transductores de presion -SP0 a -SP3 en manifold (ERR:PRESSURE_FAULT) y persistencia en SQLite (ALARM).
 5. Acoplamiento e invocación directa desde el detector espacial de defectos (YOLODetector).
 """
 
@@ -93,6 +93,39 @@ class TestSerialBridge(unittest.TestCase):
         self.assertTrue(self.bridge.hacer_ping())
         self.assertTrue(self.bridge.esta_conectado())
 
+    def test_velocidad_proporcional_banda_y_compatibilidad(self):
+        """Verifica establecer_velocidad_banda, rechazo de valores inválidos y compatibilidad."""
+        self.assertTrue(self.bridge.establecer_velocidad_banda(100))
+        stats = self.bridge.obtener_estadisticas()
+        self.assertEqual(stats["porcentaje_banda"], 100)
+        self.assertTrue(stats["banda_activa"])
+
+        self.assertTrue(self.bridge.establecer_velocidad_banda(50))
+        stats = self.bridge.obtener_estadisticas()
+        self.assertEqual(stats["porcentaje_banda"], 50)
+        self.assertTrue(stats["banda_activa"])
+
+        self.assertTrue(self.bridge.establecer_velocidad_banda(0))
+        stats = self.bridge.obtener_estadisticas()
+        self.assertEqual(stats["porcentaje_banda"], 0)
+        self.assertFalse(stats["banda_activa"])
+
+        # Valores inválidos deben rechazarse sin alterar el estado previo
+        self.assertTrue(self.bridge.establecer_velocidad_banda(50))
+        self.assertFalse(self.bridge.establecer_velocidad_banda(-1))
+        self.assertFalse(self.bridge.establecer_velocidad_banda(101))
+        self.assertFalse(self.bridge.establecer_velocidad_banda(True))
+        self.assertEqual(self.bridge.obtener_estadisticas()["porcentaje_banda"], 50)
+
+        # Compatibilidad control_banda(True/False)
+        self.assertTrue(self.bridge.control_banda(True))
+        self.assertEqual(self.bridge.obtener_estadisticas()["porcentaje_banda"], 100)
+        self.assertTrue(self.bridge.obtener_estadisticas()["banda_activa"])
+
+        self.assertTrue(self.bridge.control_banda(False))
+        self.assertEqual(self.bridge.obtener_estadisticas()["porcentaje_banda"], 0)
+        self.assertFalse(self.bridge.obtener_estadisticas()["banda_activa"])
+
     # =========================================================================
     # 2. CONCURRENCIA Y COLA ASÍNCRONA NO BLOQUEANTE
     # =========================================================================
@@ -132,16 +165,34 @@ class TestSerialBridge(unittest.TestCase):
         # Simular envío y esperar brevemente al worker
         self.bridge.hacer_ping()
         self.bridge.disparar_canal(2)
+        self.bridge.establecer_velocidad_banda(100)
+        self.bridge.establecer_velocidad_banda(50)
+        self.bridge.establecer_velocidad_banda(0)
         self.bridge.detener_todo()
 
         time.sleep(0.3)
 
         self.assertIn("PONG", respuestas_recibidas)
         self.assertIn("OK:2", respuestas_recibidas)
+        self.assertIn("OK:BANDA:100", respuestas_recibidas)
+        self.assertIn("OK:BANDA:50", respuestas_recibidas)
+        self.assertIn("OK:BANDA:0", respuestas_recibidas)
         self.assertIn("OK:STOP", respuestas_recibidas)
 
+        # Simular protocolo extendido y respuestas de error
+        respuestas_recibidas.clear()
+        self.bridge._simular_respuesta("PARO")
+        self.bridge._simular_respuesta("ACT:9")
+        self.bridge._simular_respuesta("BANDA:150")
+        self.bridge._simular_respuesta("CMD_DESCONOCIDO")
+
+        self.assertEqual(
+            respuestas_recibidas,
+            ["OK:PARO", "ERR:INVALID_CHANNEL", "ERR:INVALID_CMD", "ERR:INVALID_CMD"],
+        )
+
     # =========================================================================
-    # 4. CAPTURA DE FALLAS DEL PRESOSTATO Y ALARMAS EN SQLITE
+    # 4. CAPTURA DE FALLAS DE TRANSDUCTORES DE PRESION Y ALARMAS EN SQLITE
     # =========================================================================
 
     def test_captura_falla_presostato_y_registro_alarma_sqlite(self):
@@ -153,7 +204,7 @@ class TestSerialBridge(unittest.TestCase):
 
         self.bridge.callback_alarma = mi_cb_alarma
 
-        # Simular recepción de trama de falla de presostato desde el ESP32
+        # Simular recepción de trama de falla de presión desde los transductores del ESP32
         trama_falla = "ERR:PRESSURE_FAULT_CH_1"
         self.bridge._procesar_linea_recibida(trama_falla)
 
@@ -170,7 +221,7 @@ class TestSerialBridge(unittest.TestCase):
         self.assertGreaterEqual(len(logs), 1)
         ultimo_log = logs[0]
         self.assertEqual(ultimo_log["tipo"], "ALARM")
-        self.assertIn("presostato", ultimo_log["mensaje"].lower())
+        self.assertIn("transductores de presion -sp0 a -sp3 en manifold", ultimo_log["mensaje"].lower())
         self.assertIn("CH_1", ultimo_log["mensaje"])
 
     # =========================================================================

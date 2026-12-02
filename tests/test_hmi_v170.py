@@ -53,13 +53,14 @@ class TestHMIV170(unittest.TestCase):
         self.detector.ruta_config_maquina = self.ruta_config
         self.esp32_bridge = ESP32Bridge(puerto="TEST_PORT", baudrate=115200)
 
+        self.gestor_tiempo = GestorTiempoUso(ruta_archivo=self.ruta_estado)
         self.app = DashboardCustomTkinter(
             detector=self.detector,
             metricas=self.metricas,
             db_manager=self.db_manager,
             esp32_bridge=self.esp32_bridge,
+            gestor_tiempo=self.gestor_tiempo,
         )
-        self.app.gestor_tiempo.ruta_archivo = self.ruta_estado
 
     def tearDown(self):
         try:
@@ -100,7 +101,14 @@ class TestHMIV170(unittest.TestCase):
         self.assertEqual(self.app.slider_trigger.cget("state"), "disabled")
         self.assertEqual(self.app.btn_aplicar_trigger.cget("state"), "disabled")
         self.assertTrue(self.esp32_bridge._banda_activa)
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 100)
         self.assertEqual(self.esp32_bridge._piloto_actual, "GREEN")
+
+        # Activar SAHI durante EN_MARCHA -> banda baja proporcionalmente a 50%
+        self.app._al_conmutar_modelo("13 Clases + SAHI")
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 50)
+        self.app._al_conmutar_modelo("13 Clases")
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 100)
 
         # 3. Pulsar Paro (P) -> PARO
         self.app._al_pulsar_paro()
@@ -115,6 +123,7 @@ class TestHMIV170(unittest.TestCase):
         self.assertEqual(self.app.slider_trigger.cget("state"), "normal")
         self.assertEqual(self.app.btn_aplicar_trigger.cget("state"), "normal")
         self.assertFalse(self.esp32_bridge._banda_activa)
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 0)
         self.assertEqual(self.esp32_bridge._piloto_actual, "YELLOW")
 
         # 4. Pulsar Reset (R) -> Retorno a STANDBY
@@ -126,6 +135,7 @@ class TestHMIV170(unittest.TestCase):
         self.assertEqual(self.app.btn_paro.cget("fg_color"), "#4A1510")
         self.assertEqual(self.app.btn_reset.cget("state"), "disabled")
         self.assertEqual(self.app.btn_reset.cget("fg_color"), "#3E2D03")
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 0)
         self.assertEqual(self.esp32_bridge._piloto_actual, "WHITE")
 
     def test_bloqueo_seguridad_por_corte_abrupto(self):

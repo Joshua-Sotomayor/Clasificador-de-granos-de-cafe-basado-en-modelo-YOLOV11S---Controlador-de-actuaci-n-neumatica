@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from core.detector import YOLODetector
 from core.metricas import GestorMetricas
 from storage.database import DatabaseManager
+from storage.telemetria import GestorTiempoUso
 from hardware.serial_bridge import ESP32Bridge
 from ui.dashboard_ctk import DashboardCustomTkinter, VentanaConfirmacionTrigger
 
@@ -39,14 +40,14 @@ class TestHMIFSMBotonera(unittest.TestCase):
 
         self.esp32_bridge = ESP32Bridge(puerto="TEST_PORT", baudrate=115200)
 
+        self.gestor_tiempo = GestorTiempoUso(ruta_archivo=self.ruta_estado)
         self.app = DashboardCustomTkinter(
             detector=self.detector,
             metricas=self.metricas,
             db_manager=self.db_manager,
             esp32_bridge=self.esp32_bridge,
+            gestor_tiempo=self.gestor_tiempo,
         )
-        # Apuntar gestor_tiempo al archivo temporal
-        self.app.gestor_tiempo.ruta_archivo = self.ruta_estado
 
     def tearDown(self):
         try:
@@ -65,6 +66,7 @@ class TestHMIFSMBotonera(unittest.TestCase):
         self.assertEqual(self.app.btn_marcha.cget("state"), "normal")
         self.assertEqual(self.app.btn_paro.cget("state"), "disabled")
         self.assertEqual(self.app.btn_reset.cget("state"), "disabled")
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 0)
 
         # El slider de latencia y sus botones deben estar habilitados en reposo
         self.assertEqual(self.app.slider_latencia.cget("state"), "normal")
@@ -94,6 +96,15 @@ class TestHMIFSMBotonera(unittest.TestCase):
 
         # Comprobar hardware
         self.assertTrue(self.esp32_bridge._banda_activa)
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 100)
+
+        # Activar switch SAHI en marcha -> debe ajustar banda a 50%
+        self.app.switch_sahi.select()
+        self.app._al_cambiar_switch_sahi_compat()
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 50)
+        self.app.switch_sahi.deselect()
+        self.app._al_cambiar_switch_sahi_compat()
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 100)
 
     def test_transicion_paro_y_desbloqueo_trigger(self):
         """
@@ -121,6 +132,7 @@ class TestHMIFSMBotonera(unittest.TestCase):
 
         # Banda detenida
         self.assertFalse(self.esp32_bridge._banda_activa)
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 0)
 
     def test_transicion_reset_a_standby(self):
         """
@@ -139,6 +151,7 @@ class TestHMIFSMBotonera(unittest.TestCase):
         self.assertEqual(self.app.btn_marcha.cget("state"), "normal")
         self.assertEqual(self.app.btn_paro.cget("state"), "disabled")
         self.assertEqual(self.app.btn_reset.cget("state"), "disabled")
+        self.assertEqual(self.esp32_bridge._porcentaje_banda, 0)
 
     def test_indicadores_canales_activacion_y_apagado(self):
         """

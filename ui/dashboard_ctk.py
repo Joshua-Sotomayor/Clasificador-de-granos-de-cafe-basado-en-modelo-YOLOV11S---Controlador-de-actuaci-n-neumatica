@@ -419,6 +419,7 @@ class DashboardCustomTkinter(ctk.CTk):
         gestor_lotes: Optional[GestorLotes] = None,
         esp32_bridge: Optional[ESP32Bridge] = None,
         auto_iniciar_camara: bool = True,
+        gestor_tiempo: Optional[GestorTiempoUso] = None,
     ) -> None:
         super().__init__()
 
@@ -441,7 +442,7 @@ class DashboardCustomTkinter(ctk.CTk):
         )
 
         # Telemetría de horas de uso y persistencia anti-corte
-        self.gestor_tiempo = GestorTiempoUso(
+        self.gestor_tiempo = gestor_tiempo or GestorTiempoUso(
             ruta_archivo="storage/estado_maquina.json",
             potencia_nominal_kw=float(os.getenv("HARDWARE_POWER_KW", "0.5")),
         )
@@ -521,9 +522,9 @@ class DashboardCustomTkinter(ctk.CTk):
             except Exception as e:
                 logger.warning(f"Error al iniciar captura del detector: {e}")
 
-        # Iniciar bucle de actualización visual de video
+        # Iniciar bucle de actualización visual de video (~30 FPS)
         self._bucle_video_activo = True
-        self._id_after_bucle = self.after(30, self._bucle_actualizacion_video)
+        self._id_after_bucle = self.after(33, self._bucle_actualizacion_video)
 
         # Iniciar bucle de actualización periódica de analíticas (1 Hz)
         self._bucle_analiticas_activo = True
@@ -1453,6 +1454,10 @@ class DashboardCustomTkinter(ctk.CTk):
 
     _verificar_estado_previo_maquina = _verificar_corte_abrupto_al_arranque
 
+    def _obtener_porcentaje_banda_operativo(self) -> int:
+        """Retorna 50% en modo SAHI y 100% en modo directo para la velocidad de banda."""
+        return 50 if bool(getattr(self.detector, "modo_sahi", False)) else 100
+
     def _actualizar_fsm(self, nuevo_estado: str) -> None:
         self.estado_operativo = nuevo_estado
         self.gestor_tiempo.actualizar_estado_operativo(nuevo_estado)
@@ -1475,7 +1480,7 @@ class DashboardCustomTkinter(ctk.CTk):
             self.btn_aplicar_trigger.configure(state="normal")
 
             if self.esp32_bridge:
-                self.esp32_bridge.control_banda(False)
+                self.esp32_bridge.establecer_velocidad_banda(0)
                 self.esp32_bridge.cambiar_piloto("WHITE")
 
         elif nuevo_estado == "EN_MARCHA":
@@ -1496,7 +1501,7 @@ class DashboardCustomTkinter(ctk.CTk):
             self.btn_aplicar_trigger.configure(state="disabled")
 
             if self.esp32_bridge:
-                self.esp32_bridge.control_banda(True)
+                self.esp32_bridge.establecer_velocidad_banda(self._obtener_porcentaje_banda_operativo())
                 self.esp32_bridge.cambiar_piloto("GREEN")
 
         elif nuevo_estado == "PARO":
@@ -1518,7 +1523,7 @@ class DashboardCustomTkinter(ctk.CTk):
             self.btn_aplicar_trigger.configure(state="normal")
 
             if self.esp32_bridge:
-                self.esp32_bridge.control_banda(False)
+                self.esp32_bridge.establecer_velocidad_banda(0)
                 self.esp32_bridge.cambiar_piloto("YELLOW")
 
         elif nuevo_estado == "BLOQUEO_SEGURIDAD":
@@ -1538,7 +1543,7 @@ class DashboardCustomTkinter(ctk.CTk):
             self.btn_aplicar_trigger.configure(state="disabled")
 
             if self.esp32_bridge:
-                self.esp32_bridge.control_banda(False)
+                self.esp32_bridge.establecer_velocidad_banda(0)
                 self.esp32_bridge.cambiar_piloto("RED")
 
     def _ejecutar_arranque_marcha(self) -> None:
@@ -1738,6 +1743,9 @@ class DashboardCustomTkinter(ctk.CTk):
         if hasattr(self.detector, "cambiar_modelo"):
             self.detector.cambiar_modelo(usar_13_clases=es_13, modo_sahi=es_sahi)
         self.gestor_lotes.configurar_modelo(modelo_13_clases=es_13, modo_sahi=es_sahi)
+
+        if self.estado_operativo == "EN_MARCHA" and self.esp32_bridge:
+            self.esp32_bridge.establecer_velocidad_banda(50 if es_sahi else 100)
 
         # Sincronizar ambos selectores
         self.btn_modelos_dash.set(seleccion)
@@ -2162,9 +2170,15 @@ class DashboardCustomTkinter(ctk.CTk):
     def _al_cambiar_switch_sahi_compat(self) -> None:
         es_sahi = bool(self.switch_sahi.get())
         self.switch_sahi.configure(text=f"SAHI: {'ON' if es_sahi else 'OFF'}")
+        if hasattr(self.detector, "cambiar_modelo"):
+            self.detector.cambiar_modelo(
+                usar_13_clases=self.detector.es_modo_13clases, modo_sahi=es_sahi
+            )
         self.gestor_lotes.configurar_modelo(
             modelo_13_clases=self.detector.es_modo_13clases, modo_sahi=es_sahi
         )
+        if self.estado_operativo == "EN_MARCHA" and self.esp32_bridge:
+            self.esp32_bridge.establecer_velocidad_banda(50 if es_sahi else 100)
 
     def _al_cambiar_camara_top_compat(self, seleccion: str) -> None:
         nueva_top = self._parsear_fuente_texto(seleccion)
@@ -2246,7 +2260,7 @@ class DashboardCustomTkinter(ctk.CTk):
 
         try:
             if self.esp32_bridge:
-                self.esp32_bridge.control_banda(False)
+                self.esp32_bridge.establecer_velocidad_banda(0)
                 self.esp32_bridge.desconectar()
         except Exception:
             pass

@@ -1,55 +1,67 @@
 /**
  * @file main.cpp
- * @brief Firmware ESP32 Esclavo para Actuación Mecatrónica Neumática (MOPPI v1.7.0)
- * 
+ * @brief Firmware ESP32 Esclavo para Actuación Mecatrónica Neumática (-PCB1, MOPPI)
+ *
  * Gestiona:
- * 1. Control de 4 canales de electroválvulas con extensión y rearmado de pulso continuo (millis()).
- * 2. Control de tracción de banda transportadora (BANDA:ON, BANDA:OFF en GPIO 22).
- * 3. Señalización óptica con luces piloto industriales (24V): ROJA (18), VERDE (17), BLANCA (16), AMARILLA (4).
- * 4. Lectura analógica de transductores de presión en manifold (GPIOs 34, 35, 32, 33) y presostato digital (GPIO 19).
- * 5. Protocolo serial bidireccional delimitado por '\n' a 115200 baudios.
+ * 1. Control de 4 canales de electroválvulas (-Y1..-Y4) con extensión y rearmado de pulso continuo (millis()).
+ * 2. Control proporcional PWM del alimentador vibratorio (-A_AV via filtro RC 10 kOhm / 1 uF + LMV358M, 0 a 5 V) en GPIO 22.
+ * 3. Señalización óptica con luces piloto industriales (-H1..-H4, 24V): ROJA (18), VERDE (17), BLANCA (16), AMARILLA (4).
+ * 4. Lectura analógica de transductores piezoresistivos de presión (-SP0..-SP3, 0 a 5 bar, 0.5 a 4.5 V) en GPIOs 34, 35, 32, 33.
+ * 5. Protocolo serial seguro delimitado por '\n' a 115200 baudios.
  */
 
 #include <Arduino.h>
+#include <limits.h>
+#include <string.h>
 
 // =====================================================================
-// 1. CONFIGURACIÓN DE PINES Y CONSTANTES (MAPEO CONSOLIDADO)
+// 1. CONFIGURACIÓN DE PINES Y CONSTANTES (-PCB1, TABLA 7 Y TABLA 25)
 // =====================================================================
 
 static const uint8_t NUM_CANALES = 4;
 static const unsigned long TIEMPO_PULSO_DEFAULT_MS = 20;
 
-// Mapeo de pines GPIO para las 4 electroválvulas neumáticas
+// Mapeo de pines GPIO para las 4 electroválvulas neumáticas (-Y1..-Y4)
 static const uint8_t PINES_VALVULAS[NUM_CANALES] = {
-    25,  // Canal 0
-    26,  // Canal 1
-    27,  // Canal 2
-    14   // Canal 3
+    25,  // Canal 0 (-Y1)
+    26,  // Canal 1 (-Y2)
+    27,  // Canal 2 (-Y3)
+    14   // Canal 3 (-Y4)
 };
 
-// Habilitación de tracción de banda transportadora
+// Control PWM del alimentador vibratorio (-A_AV via filtro RC 10 kOhm / 1 uF + LMV358M)
 static const uint8_t PIN_CONTROL_BANDA = 22;
+static const uint32_t PWM_BANDA_FREQ_HZ = 20000;
+static const uint8_t PWM_BANDA_RES_BITS = 8;
+#if !(defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3))
+static const uint8_t PWM_BANDA_CANAL = 0;
+#endif
 
-// Luces piloto de estado industrial (24V vía transistores / drivers)
+// Luces piloto de estado industrial (-H1..-H4, 24V vía transistores / drivers)
 static const uint8_t PIN_LUZ_ROJA     = 18;
 static const uint8_t PIN_LUZ_VERDE    = 17;
 static const uint8_t PIN_LUZ_BLANCA   = 16;
 static const uint8_t PIN_LUZ_AMARILLA = 4;
 
-// Entradas analógicas de presión en galería/manifold (0..4095)
+// Entradas analógicas ADC1 de sensores piezoresistivos (-SP0..-SP3, 0..5 bar, 0.5..4.5 V)
 static const uint8_t PINES_PRESION[NUM_CANALES] = {
-    34,  // Canal 0
-    35,  // Canal 1
-    32,  // Canal 2
-    33   // Canal 3
+    34,  // Canal 0 (-SP0)
+    35,  // Canal 1 (-SP1)
+    32,  // Canal 2 (-SP2)
+    33   // Canal 3 (-SP3)
 };
 
-// Pin del presostato digital en la galería del manifold
-// INPUT_PULLUP: LOW = Presión adecuada en galería, HIGH = Falla o descompresión
-static const uint8_t PIN_PRESOSTATO = 19;
+// Divisor resistivo en acondicionamiento de presión (Rsup = 330 Ohm, Rinf = 470 Ohm -> 0.5875)
+static const float R_DIV_SUP_OHM = 330.0f;
+static const float R_DIV_INF_OHM = 470.0f;
+static const float FACTOR_DIVISOR_PRESION = R_DIV_INF_OHM / (R_DIV_SUP_OHM + R_DIV_INF_OHM);
+
+// Umbrales configurables de diagnóstico neumático (coherentes con Tabla 25)
+static const float UMBRAL_SENSOR_DESCONECTADO_V = 0.25f;
+static const float UMBRAL_PRESION_MIN_BAR = 1.0f;
 
 // =====================================================================
-// 2. ESTRUCTURA DE ESTADO DE CANALES
+// 2. ESTRUCTURA DE ESTADO DE CANALES Y BUFFER SERIAL
 // =====================================================================
 
 struct CanalValvula {
@@ -61,19 +73,23 @@ struct CanalValvula {
 
 static CanalValvula canales[NUM_CANALES];
 
-// Buffer para recepción serial no bloqueante
+// Buffer para recepción serial no bloqueante con guarda contra desbordamiento
 static const size_t BUFFER_SERIAL_LEN = 64;
 static char bufferSerial[BUFFER_SERIAL_LEN];
 static size_t indiceBuffer = 0;
+static bool bufferDesbordado = false;
 
 // =====================================================================
 // 3. DECLARACIÓN DE FUNCIONES AUXILIARES
 // =====================================================================
 
+bool parsearEnteroEstricto(const char* texto, int& valorSalida, int minVal, int maxVal);
+void fijarPwmBanda(uint8_t duty);
 void procesarComando(const char* comando);
 void desactivarTodosLosCanales();
 void dispararCanal(uint8_t canal);
 void conmutarPiloto(const char* color);
+bool verificarPresionCanal(uint8_t canal);
 void leerSerialNoBloqueante();
 void actualizarTemporizadores();
 
@@ -98,11 +114,16 @@ void setup() {
         digitalWrite(canales[i].pin, LOW);
     }
 
-    // Configurar tracción de banda transportadora
-    pinMode(PIN_CONTROL_BANDA, OUTPUT);
-    digitalWrite(PIN_CONTROL_BANDA, LOW);
+    // Configurar PWM para control proporcional de alimentador vibratorio (-A_AV)
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+    ledcAttach(PIN_CONTROL_BANDA, PWM_BANDA_FREQ_HZ, PWM_BANDA_RES_BITS);
+#else
+    ledcSetup(PWM_BANDA_CANAL, PWM_BANDA_FREQ_HZ, PWM_BANDA_RES_BITS);
+    ledcAttachPin(PIN_CONTROL_BANDA, PWM_BANDA_CANAL);
+#endif
+    fijarPwmBanda(0);
 
-    // Configurar luces piloto de señalización (por defecto standby: BLANCO encendido)
+    // Configurar luces piloto de señalización (arranque por defecto: BLANCA encendida)
     pinMode(PIN_LUZ_ROJA, OUTPUT);
     digitalWrite(PIN_LUZ_ROJA, LOW);
 
@@ -115,13 +136,12 @@ void setup() {
     pinMode(PIN_LUZ_AMARILLA, OUTPUT);
     digitalWrite(PIN_LUZ_AMARILLA, LOW);
 
-    // Configurar entradas de presión analógica
+    // Configurar entradas analógicas ADC1 de transductores piezoresistivos (-SP0..-SP3)
+    analogReadResolution(12);
+    analogSetAttenuation(ADC_11db);
     for (uint8_t i = 0; i < NUM_CANALES; i++) {
         pinMode(PINES_PRESION[i], INPUT);
     }
-
-    // Configurar presostato digital con pull-up interna
-    pinMode(PIN_PRESOSTATO, INPUT_PULLUP);
 
     Serial.println("MOPPI:ESP32_READY");
 }
@@ -130,7 +150,7 @@ void loop() {
     // 1. Lectura y ensamblado no bloqueante de tramas seriales
     leerSerialNoBloqueante();
 
-    // 2. Control de apagado automático de pulsos de 20ms y chequeo de presostato
+    // 2. Control de apagado automático de pulsos de 20 ms y verificación analógica por canal
     actualizarTemporizadores();
 }
 
@@ -138,20 +158,66 @@ void loop() {
 // 5. IMPLEMENTACIÓN DE FUNCIONES
 // =====================================================================
 
+bool parsearEnteroEstricto(const char* texto, int& valorSalida, int minVal, int maxVal) {
+    if (texto == nullptr || texto[0] == '\0') {
+        return false;
+    }
+
+    long acumulado = 0;
+    for (size_t i = 0; texto[i] != '\0'; i++) {
+        char c = texto[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        int digito = c - '0';
+        if (acumulado > (LONG_MAX - digito) / 10L) {
+            return false;
+        }
+        acumulado = acumulado * 10L + digito;
+        if (acumulado > (long)maxVal) {
+            return false;
+        }
+    }
+
+    if (acumulado < (long)minVal || acumulado > (long)maxVal) {
+        return false;
+    }
+
+    valorSalida = (int)acumulado;
+    return true;
+}
+
+void fijarPwmBanda(uint8_t duty) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+    ledcWrite(PIN_CONTROL_BANDA, duty);
+#else
+    ledcWrite(PWM_BANDA_CANAL, duty);
+#endif
+}
+
 void leerSerialNoBloqueante() {
     while (Serial.available() > 0) {
         char c = (char)Serial.read();
 
         if (c == '\n' || c == '\r') {
-            if (indiceBuffer > 0) {
+            if (bufferDesbordado) {
+                bufferDesbordado = false;
+                indiceBuffer = 0;
+                Serial.println("ERR:INVALID_CMD");
+            } else if (indiceBuffer > 0) {
                 bufferSerial[indiceBuffer] = '\0';
                 procesarComando(bufferSerial);
                 indiceBuffer = 0;
             }
         } else {
+            if (bufferDesbordado) {
+                // Descartar resto de trama hasta fin de línea
+                continue;
+            }
             if (indiceBuffer < BUFFER_SERIAL_LEN - 1) {
                 bufferSerial[indiceBuffer++] = c;
             } else {
+                bufferDesbordado = true;
                 indiceBuffer = 0;
             }
         }
@@ -165,47 +231,65 @@ void procesarComando(const char* comando) {
         return;
     }
 
-    // Comando STOP -> Desactiva todas las válvulas inmediatamente
+    // Comando STOP -> Apaga válvulas y fija banda PWM en 0
     if (strcmp(comando, "STOP") == 0) {
         desactivarTodosLosCanales();
-        digitalWrite(PIN_CONTROL_BANDA, LOW);
+        fijarPwmBanda(0);
         Serial.println("OK:STOP");
         return;
     }
 
-    // Tracción de banda transportadora
-    if (strcmp(comando, "BANDA:ON") == 0) {
-        digitalWrite(PIN_CONTROL_BANDA, HIGH);
-        Serial.println("OK:BANDA_ON");
-        return;
-    }
-    if (strcmp(comando, "BANDA:OFF") == 0) {
-        digitalWrite(PIN_CONTROL_BANDA, LOW);
-        Serial.println("OK:BANDA_OFF");
+    // Comando PARO -> Apaga válvulas y fija banda PWM en 0
+    if (strcmp(comando, "PARO") == 0) {
+        desactivarTodosLosCanales();
+        fijarPwmBanda(0);
+        Serial.println("OK:PARO");
         return;
     }
 
-    // Señalización de luces piloto: PILOT:<COLOR>
+    // Control de alimentador vibratorio / banda: BANDA:ON, BANDA:OFF o BANDA:<0..100>
+    if (strcmp(comando, "BANDA:ON") == 0) {
+        fijarPwmBanda(255);
+        Serial.println("OK:BANDA:100");
+        return;
+    }
+    if (strcmp(comando, "BANDA:OFF") == 0) {
+        fijarPwmBanda(0);
+        Serial.println("OK:BANDA:0");
+        return;
+    }
+    if (strncmp(comando, "BANDA:", 6) == 0) {
+        int pct = 0;
+        if (parsearEnteroEstricto(comando + 6, pct, 0, 100)) {
+            uint8_t duty = (uint8_t)((pct * 255 + 50) / 100);
+            fijarPwmBanda(duty);
+            Serial.print("OK:BANDA:");
+            Serial.println(pct);
+        } else {
+            Serial.println("ERR:INVALID_CMD");
+        }
+        return;
+    }
+
+    // Señalización de luces piloto: PILOT:<RED|GREEN|WHITE|YELLOW>
     if (strncmp(comando, "PILOT:", 6) == 0) {
         conmutarPiloto(comando + 6);
         return;
     }
 
-    // Comando ACT:<canal> -> Activa o reengancha el pulso del canal especificado
+    // Comando ACT:<0..3> -> Activa o reengancha el pulso del canal especificado
     if (strncmp(comando, "ACT:", 4) == 0) {
-        int canal = atoi(comando + 4);
-        if (canal >= 0 && canal < NUM_CANALES) {
+        int canal = 0;
+        if (parsearEnteroEstricto(comando + 4, canal, 0, NUM_CANALES - 1)) {
             dispararCanal((uint8_t)canal);
         } else {
-            Serial.print("ERR:INVALID_CHANNEL_");
-            Serial.println(canal);
+            Serial.println("ERR:INVALID_CHANNEL");
         }
         return;
     }
 
-    // Comando desconocido
-    Serial.print("ERR:UNKNOWN_CMD_");
-    Serial.println(comando);
+    // Comando desconocido (sin reflejar trama cruda)
+    Serial.println("ERR:INVALID_CMD");
 }
 
 void conmutarPiloto(const char* color) {
@@ -234,8 +318,7 @@ void conmutarPiloto(const char* color) {
         digitalWrite(PIN_LUZ_AMARILLA, HIGH);
         Serial.println("OK:PILOT:YELLOW");
     } else {
-        Serial.print("ERR:UNKNOWN_PILOT_COLOR_");
-        Serial.println(color);
+        Serial.println("ERR:INVALID_CMD");
     }
 }
 
@@ -267,6 +350,18 @@ void desactivarTodosLosCanales() {
     }
 }
 
+bool verificarPresionCanal(uint8_t canal) {
+    uint16_t raw = (uint16_t)analogRead(PINES_PRESION[canal]);
+    float vAdc = ((float)raw / 4095.0f) * 3.3f;
+    float vSensor = vAdc / FACTOR_DIVISOR_PRESION;
+    float presionBar = ((vSensor - 0.5f) / 4.0f) * 5.0f;
+
+    if (vSensor < UMBRAL_SENSOR_DESCONECTADO_V || presionBar < UMBRAL_PRESION_MIN_BAR) {
+        return false;
+    }
+    return true;
+}
+
 void actualizarTemporizadores() {
     unsigned long ahora = millis();
 
@@ -279,9 +374,7 @@ void actualizarTemporizadores() {
 
                 if (canales[i].pendienteVerificacionPresion) {
                     canales[i].pendienteVerificacionPresion = false;
-                    int estadoPresostato = digitalRead(PIN_PRESOSTATO);
-
-                    if (estadoPresostato == HIGH) {
+                    if (!verificarPresionCanal(i)) {
                         Serial.print("ERR:PRESSURE_FAULT_CH_");
                         Serial.println(i);
                     } else {

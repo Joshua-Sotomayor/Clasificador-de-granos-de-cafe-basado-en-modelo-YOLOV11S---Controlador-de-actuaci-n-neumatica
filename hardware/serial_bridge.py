@@ -11,7 +11,7 @@ import time
 import queue
 import logging
 import threading
-from typing import Optional, Callable, Dict, Any
+from typing import Optional, Callable, Dict, Any, Union
 
 try:
     import serial
@@ -45,7 +45,7 @@ class ESP32Bridge:
     1. Envío no bloqueante mediante cola thread-safe (O(1)).
     2. Hilo emisor y receptor desacoplados para cero latencia en FPS.
     3. Modo de simulación virtual automático ante ausencia de hardware.
-    4. Redirección de fallas del presostato hacia logs locales de SQLite (ALARM).
+    4. Redirección de fallas de los transductores de presion -SP0 a -SP3 en manifold hacia logs locales de SQLite (ALARM).
     """
 
     def __init__(
@@ -79,6 +79,7 @@ class ESP32Bridge:
         self._ultimo_ping_ts: float = 0.0
         self._latencia_ping_ms: float = 0.0
         self._banda_activa: bool = False
+        self._porcentaje_banda: int = 0
         self._piloto_actual: str = "WHITE"
         self._lock_stats = threading.Lock()
 
@@ -148,23 +149,46 @@ class ESP32Bridge:
             return False
 
     def detener_todo(self) -> bool:
-        """Encola el comando STOP para apagar inmediatamente todas las electroválvulas."""
+        """Encola el comando STOP para apagar inmediatamente todas las electroválvulas y la banda."""
+        self._porcentaje_banda = 0
+        self._banda_activa = False
         try:
             self._cola_envio.put_nowait("STOP")
             return True
         except queue.Full:
             return False
 
-    def control_banda(self, activa: bool) -> bool:
-        """Encola el comando para encender (BANDA:ON) o apagar (BANDA:OFF) la tracción."""
-        self._banda_activa = bool(activa)
-        trama = "BANDA:ON" if activa else "BANDA:OFF"
+    def establecer_velocidad_banda(self, porcentaje: int) -> bool:
+        """
+        Encola el comando proporcional BANDA:<0..100> para regular el alimentador vibratorio.
+        Retorna False si el porcentaje es inválido o si la cola está llena.
+        """
+        if not isinstance(porcentaje, int) or isinstance(porcentaje, bool) or not (0 <= porcentaje <= 100):
+            logger.warning(f"[ESP32Bridge] Porcentaje de banda inválido: {porcentaje}")
+            return False
+
+        self._porcentaje_banda = porcentaje
+        self._banda_activa = (porcentaje > 0)
+        trama = f"BANDA:{porcentaje}"
         try:
             self._cola_envio.put_nowait(trama)
             return True
         except queue.Full:
             logger.error(f"[ESP32Bridge] Cola llena al enviar {trama}")
             return False
+
+    def control_banda(self, activa: Union[bool, int], porcentaje: Optional[int] = None) -> bool:
+        """
+        Controla la tracción/alimentador de banda manteniendo retrocompatibilidad.
+        Delega hacia establecer_velocidad_banda(porcentaje).
+        """
+        if porcentaje is not None:
+            return self.establecer_velocidad_banda(porcentaje)
+        if isinstance(activa, bool):
+            return self.establecer_velocidad_banda(100 if activa else 0)
+        if isinstance(activa, int):
+            return self.establecer_velocidad_banda(activa)
+        return False
 
     def cambiar_piloto(self, color: str) -> bool:
         """
@@ -217,6 +241,8 @@ class ESP32Bridge:
                 "latencia_ping_ms": round(self._latencia_ping_ms, 2),
                 "en_simulacion": self._en_simulacion,
                 "cola_pendientes": self._cola_envio.qsize(),
+                "porcentaje_banda": self._porcentaje_banda,
+                "banda_activa": self._banda_activa,
             }
 
     def cerrar(self) -> None:
@@ -303,21 +329,38 @@ class ESP32Bridge:
             self._procesar_linea_recibida("PONG")
         elif comando == "STOP":
             self._procesar_linea_recibida("OK:STOP")
+        elif comando == "PARO":
+            self._procesar_linea_recibida("OK:PARO")
         elif comando == "BANDA:ON":
-            self._procesar_linea_recibida("OK:BANDA_ON")
+            self._procesar_linea_recibida("OK:BANDA:100")
         elif comando == "BANDA:OFF":
-            self._procesar_linea_recibida("OK:BANDA_OFF")
+            self._procesar_linea_recibida("OK:BANDA:0")
+        elif comando.startswith("BANDA:"):
+            arg = comando[6:]
+            if arg and arg.isascii() and arg.isdigit() and 0 <= int(arg) <= 100:
+                self._procesar_linea_recibida(f"OK:BANDA:{int(arg)}")
+            else:
+                self._procesar_linea_recibida("ERR:INVALID_CMD")
         elif comando.startswith("PILOT:"):
-            self._procesar_linea_recibida(f"OK:{comando}")
+            color = comando[6:]
+            if color in ("RED", "GREEN", "WHITE", "YELLOW"):
+                self._procesar_linea_recibida(f"OK:PILOT:{color}")
+            else:
+                self._procesar_linea_recibida("ERR:INVALID_CMD")
         elif comando.startswith("ACT:"):
-            canal = comando[4:]
-            self._procesar_linea_recibida(f"OK:{canal}")
+            arg = comando[4:]
+            if arg and arg.isascii() and arg.isdigit() and 0 <= int(arg) <= 3:
+                self._procesar_linea_recibida(f"OK:{int(arg)}")
+            else:
+                self._procesar_linea_recibida("ERR:INVALID_CHANNEL")
+        else:
+            self._procesar_linea_recibida("ERR:INVALID_CMD")
 
     def _procesar_linea_recibida(self, linea: str) -> None:
         """
         Analiza las tramas provenientes del ESP32 y despacha eventos/alarmas.
         """
-        # 1. Alarma crítica de presostato: ERR:PRESSURE_FAULT_CH_<canal>
+        # 1. Alarma crítica de transductores de presion -SP0 a -SP3 en manifold: ERR:PRESSURE_FAULT_CH_<canal>
         if linea.startswith("ERR:PRESSURE_FAULT"):
             with self._lock_stats:
                 self._total_fallas_presion += 1
@@ -328,7 +371,7 @@ class ESP32Bridge:
             if self.db_manager and hasattr(self.db_manager, "registrar_log_local"):
                 self.db_manager.registrar_log_local(
                     "ALARM",
-                    f"Falla de presión neumática detectada por presostato en manifold ({linea})",
+                    f"Falla de presión neumática detectada en transductores de presion -SP0 a -SP3 en manifold ({linea})",
                 )
 
             if self.callback_alarma:
