@@ -34,6 +34,8 @@ Thumbs.db
 # Archivos binarios, modelos compilados y datasets pesados
 *.zip
 *.pt
+!models/best.pt
+!models/best_13clases.pt
 *.hef
 *.engine
 
